@@ -1,0 +1,176 @@
+use super::*;
+use std::collections::HashSet;
+
+pub trait ScopeRoots {
+    fn scope_stores(&mut self, scope: u32) -> Result<Vec<StoreId>>;
+    fn scope_values(&mut self, _: u32) -> Result<Vec<Value>> {
+        Ok(vec![])
+    }
+    fn implementation_values(&mut self, _: &Implementation) -> Result<Vec<Value>> {
+        Ok(vec![])
+    }
+}
+pub struct NoScopeRoots;
+impl ScopeRoots for NoScopeRoots {
+    fn scope_stores(&mut self, _: u32) -> Result<Vec<StoreId>> {
+        Err(ValueError::new("unsupported_scope_roots"))
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Collection {
+    pub objects_freed: usize,
+    pub stores_freed: Vec<StoreId>,
+    pub objects_live: usize,
+    pub stores_live: usize,
+}
+enum Root {
+    Object(ObjId),
+    Store(StoreId),
+    Scope(u32),
+}
+
+fn object_root(value: Value) -> Option<Root> {
+    value.object().map(Root::Object)
+}
+
+impl ValueIterator {
+    pub fn source(&self) -> Value {
+        self.source
+    }
+}
+
+impl Heap {
+    pub fn allocations_since_collection(&self) -> usize {
+        self.allocations_since_collection
+    }
+    pub fn object_slots(&self) -> usize {
+        self.objects.len()
+    }
+    pub fn collect(&mut self, values: &[Value], stores: &[StoreId]) -> Result<Collection> {
+        self.collect_with(values, stores, &mut NoScopeRoots)
+    }
+    /// Collection is explicit at VM safepoints. The caller roots every active
+    /// frame/iterator, module cache and namespace and resolves lexical scopes.
+    /// A missing scope hook fails before sweeping, preserving all objects.
+    pub fn collect_with(
+        &mut self,
+        values: &[Value],
+        stores: &[StoreId],
+        scopes: &mut impl ScopeRoots,
+    ) -> Result<Collection> {
+        let mut object_marks = vec![false; self.objects.len()];
+        let mut store_marks = vec![false; self.stores.len()];
+        let mut scope_marks = HashSet::new();
+        let mut work: Vec<Root> = values
+            .iter()
+            .copied()
+            .filter_map(object_root)
+            .chain(stores.iter().copied().map(Root::Store))
+            .collect();
+        while let Some(root) = work.pop() {
+            match root {
+                Root::Object(id) => {
+                    let index = id.0 as usize;
+                    if index >= object_marks.len() || self.objects[index].is_none() {
+                        return Err(ValueError::new("error_invalid_value_handle"));
+                    }
+                    if object_marks[index] {
+                        continue;
+                    }
+                    object_marks[index] = true;
+                    match self.objects[index].as_ref().unwrap() {
+                        Object::List(values) | Object::Tuple(values) | Object::Sequence(values) => {
+                            work.extend(values.iter().copied().filter_map(object_root))
+                        }
+                        Object::Dict(table) | Object::Set(table) => {
+                            for entry in table.entries.iter().flatten() {
+                                work.extend(object_root(entry.key));
+                                work.extend(object_root(entry.value));
+                            }
+                        }
+                        Object::Module(module) => work.push(Root::Store(module.fields)),
+                        Object::Bag { fields, hidden, .. } => {
+                            work.push(Root::Store(*fields));
+                            if let Some(hidden) = hidden {
+                                work.push(Root::Store(*hidden));
+                            }
+                        }
+                        Object::Function(function) => {
+                            work.extend(
+                                scopes
+                                    .implementation_values(&function.implementation)?
+                                    .into_iter()
+                                    .filter_map(object_root),
+                            );
+                            work.extend(function.method_object.and_then(object_root));
+                            if let Some(scope) = function.lexical_scope {
+                                work.push(Root::Scope(scope));
+                            }
+                        }
+                        Object::Drone(drone) => {
+                            work.extend(drone.return_value.and_then(object_root));
+                        }
+                        Object::Text(_) | Object::Range(_) => (),
+                    }
+                }
+                Root::Store(id) => {
+                    let index = id.0 as usize;
+                    if index >= store_marks.len() || self.stores[index].is_none() {
+                        return Err(ValueError::new("error_invalid_store_handle"));
+                    }
+                    if store_marks[index] {
+                        continue;
+                    }
+                    store_marks[index] = true;
+                    work.extend(
+                        self.stores[index]
+                            .as_ref()
+                            .unwrap()
+                            .fields
+                            .iter()
+                            .filter_map(|binding| object_root(binding.value)),
+                    );
+                }
+                Root::Scope(scope) => {
+                    if scope_marks.insert(scope) {
+                        work.extend(scopes.scope_stores(scope)?.into_iter().map(Root::Store));
+                        work.extend(
+                            scopes
+                                .scope_values(scope)?
+                                .into_iter()
+                                .filter_map(object_root),
+                        );
+                    }
+                }
+            }
+        }
+        let mut objects_freed = 0;
+        let mut stores_freed = vec![];
+        let mut objects_live = 0;
+        let mut stores_live = 0;
+        for (index, (object, marked)) in self.objects.iter_mut().zip(object_marks).enumerate() {
+            if marked {
+                objects_live += 1;
+            } else if object.take().is_some() {
+                objects_freed += 1;
+                self.free_objects.push(ObjId(index as u32));
+            }
+        }
+        for (index, (store, marked)) in self.stores.iter_mut().zip(store_marks).enumerate() {
+            if marked {
+                stores_live += 1;
+            } else if store.take().is_some() {
+                let id = StoreId(index as u32);
+                stores_freed.push(id);
+                self.free_stores.push(id);
+            }
+        }
+        self.allocations_since_collection = 0;
+        Ok(Collection {
+            objects_freed,
+            stores_freed,
+            objects_live,
+            stores_live,
+        })
+    }
+}

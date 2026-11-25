@@ -1,0 +1,508 @@
+//! Engine-internal random streams. No prediction/state API is exposed to scripts.
+//! Crop entropy is shared at refill boundaries, matching the headless fixture's
+//! single provider; simulation streams remain SHA-derived System.Random streams.
+use crate::{numeric::mono_i32, random::MonoRandom};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamError {
+    InvalidRange,
+    InvalidBufferSize,
+    Allocation,
+    Entropy(String),
+    ReplayExhausted,
+    Poisoned,
+}
+impl fmt::Display for StreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for StreamError {}
+pub type Result<T> = std::result::Result<T, StreamError>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntropyKind {
+    NativeOs,
+    SeededSurrogate { seed: i32 },
+    Replay,
+}
+// The provider already lives in one Arc/Mutex allocation. Keeping the small
+// seeded state inline avoids a second allocation and pointer chase per refill.
+#[allow(clippy::large_enum_variant)]
+enum EntropyState {
+    NativeOs,
+    Seeded(MonoRandom),
+    Replay { bytes: Vec<u8>, position: usize },
+}
+struct EntropyInner {
+    state: EntropyState,
+    filled: u64,
+    refills: u64,
+}
+#[derive(Clone)]
+pub struct Entropy {
+    kind: EntropyKind,
+    inner: Arc<Mutex<EntropyInner>>,
+}
+impl fmt::Debug for Entropy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Entropy")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+impl Entropy {
+    fn new(kind: EntropyKind, state: EntropyState) -> Self {
+        Self {
+            kind,
+            inner: Arc::new(Mutex::new(EntropyInner {
+                state,
+                filled: 0,
+                refills: 0,
+            })),
+        }
+    }
+    pub fn native() -> Self {
+        Self::new(EntropyKind::NativeOs, EntropyState::NativeOs)
+    }
+    pub fn seeded(seed: i32) -> Self {
+        Self::new(
+            EntropyKind::SeededSurrogate { seed },
+            EntropyState::Seeded(MonoRandom::new(seed)),
+        )
+    }
+    pub fn replay(bytes: Vec<u8>) -> Self {
+        Self::new(
+            EntropyKind::Replay,
+            EntropyState::Replay { bytes, position: 0 },
+        )
+    }
+    pub fn kind(&self) -> &EntropyKind {
+        &self.kind
+    }
+    pub fn counters(&self) -> Result<(u64, u64)> {
+        let state = self.inner.lock().map_err(|_| StreamError::Poisoned)?;
+        Ok((state.filled, state.refills))
+    }
+    pub fn fill(&self, output: &mut [u8]) -> Result<()> {
+        let mut inner = self.inner.lock().map_err(|_| StreamError::Poisoned)?;
+        match &mut inner.state {
+            EntropyState::NativeOs => {
+                getrandom::fill(output).map_err(|error| StreamError::Entropy(error.to_string()))?
+            }
+            EntropyState::Seeded(random) => random.fill_bytes(output),
+            EntropyState::Replay { bytes, position } => {
+                let end = position
+                    .checked_add(output.len())
+                    .ok_or(StreamError::ReplayExhausted)?;
+                let source = bytes
+                    .get(*position..end)
+                    .ok_or(StreamError::ReplayExhausted)?;
+                output.copy_from_slice(source);
+                *position = end;
+            }
+        }
+        inner.filled = inner.filled.wrapping_add(output.len() as u64);
+        inner.refills = inner.refills.wrapping_add(1);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CryptoSnapshot {
+    pub buffer: Vec<u8>,
+    pub position: usize,
+    pub salt_state: u64,
+    pub instance: i32,
+    pub salt: i32,
+}
+#[derive(Clone)]
+pub struct BufferedCrypto {
+    buffer: Vec<u8>,
+    position: usize,
+    salt_state: u64,
+    instance: i32,
+    salt: i32,
+    entropy: Entropy,
+}
+impl fmt::Debug for BufferedCrypto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BufferedCrypto")
+            .field("position", &self.position)
+            .field("instance", &self.instance)
+            .field("entropy", &self.entropy)
+            .finish_non_exhaustive()
+    }
+}
+impl BufferedCrypto {
+    pub fn new(salt: i32, buffer_bytes: i32, instance: i32, entropy: Entropy) -> Result<Self> {
+        if buffer_bytes > 2_147_483_640 {
+            return Err(StreamError::InvalidBufferSize);
+        }
+        let length = ((buffer_bytes.max(8) + 7) & !7) as usize;
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(length)
+            .map_err(|_| StreamError::Allocation)?;
+        buffer.resize(length, 0);
+        Ok(Self {
+            position: length,
+            buffer,
+            salt_state: ((instance as u32 as u64) << 32) | (salt as u32 as u64),
+            instance,
+            salt,
+            entropy,
+        })
+    }
+    fn mix(&mut self) -> u64 {
+        self.salt_state = self.salt_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.salt_state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+    pub fn salt_bytes(&mut self, bytes: &mut [u8]) {
+        let (chunks, tail) = bytes.as_chunks_mut::<8>();
+        for chunk in chunks {
+            let mask = self.mix().to_le_bytes();
+            for (index, byte) in chunk.iter_mut().enumerate() {
+                *byte ^= mask[index];
+            }
+        }
+        if !tail.is_empty() {
+            let mask = self.mix().to_le_bytes();
+            for (index, byte) in tail.iter_mut().enumerate() {
+                *byte ^= mask[index];
+            }
+        }
+    }
+    pub fn next_i32(&mut self) -> Result<i32> {
+        if self.position >= self.buffer.len() {
+            // Move the buffer out temporarily so salting does not alias self.
+            let mut buffer = std::mem::take(&mut self.buffer);
+            if let Err(error) = self.entropy.fill(&mut buffer) {
+                self.buffer = buffer;
+                return Err(error);
+            }
+            self.salt_bytes(&mut buffer);
+            self.buffer = buffer;
+            self.position = 0;
+        }
+        let bytes: &[u8; 4] = self.buffer[self.position..self.position + 4]
+            .try_into()
+            .expect("aligned 4-byte stream buffer");
+        let value = (u32::from_le_bytes(*bytes) & 0x7fff_ffff) as i32;
+        self.position += 4;
+        Ok(if value == i32::MAX { value - 1 } else { value })
+    }
+    pub fn next_double(&mut self) -> Result<f64> {
+        Ok(self.next_i32()? as f64 * (1.0 / i32::MAX as f64))
+    }
+    pub fn below(&mut self, max: i32) -> Result<i32> {
+        if max < 0 {
+            return Err(StreamError::InvalidRange);
+        }
+        Ok(mono_i32(self.next_double()? * max as f64))
+    }
+    pub fn between(&mut self, min: i32, max: i32) -> Result<i32> {
+        if min > max {
+            return Err(StreamError::InvalidRange);
+        }
+        let width = max as i64 - min as i64;
+        Ok(mono_i32(self.next_double()? * width as f64).wrapping_add(min))
+    }
+    pub fn fill_bytes(&mut self, output: &mut [u8]) -> Result<()> {
+        self.entropy.fill(output)?;
+        self.salt_bytes(output);
+        Ok(())
+    }
+    pub fn snapshot(&self) -> CryptoSnapshot {
+        CryptoSnapshot {
+            buffer: self.buffer.clone(),
+            position: self.position,
+            salt_state: self.salt_state,
+            instance: self.instance,
+            salt: self.salt,
+        }
+    }
+    /// Restore a checkpoint only when its constructor identity and buffer shape
+    /// agree; entropy provider remains the world's original shared provider.
+    pub fn restore(&mut self, snapshot: &CryptoSnapshot) -> Result<()> {
+        if snapshot.salt != self.salt
+            || snapshot.instance != self.instance
+            || snapshot.buffer.len() != self.buffer.len()
+            || snapshot.position > snapshot.buffer.len()
+            || !snapshot.position.is_multiple_of(4)
+        {
+            return Err(StreamError::InvalidBufferSize);
+        }
+        self.buffer.clone_from(&snapshot.buffer);
+        self.position = snapshot.position;
+        self.salt_state = snapshot.salt_state;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub enum RandomStream {
+    Seeded(MonoRandom),
+    Crypto(BufferedCrypto),
+}
+impl fmt::Debug for RandomStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Seeded(_) => f.write_str("Seeded(MonoRandom)"),
+            Self::Crypto(value) => value.fmt(f),
+        }
+    }
+}
+impl RandomStream {
+    /// Engine checkpoint/debug state only; the script API cannot access it.
+    pub fn seeded_snapshot(&self) -> Option<(usize, usize, [i32; 56])> {
+        match self {
+            Self::Seeded(random) => Some(random.snapshot()),
+            Self::Crypto(_) => None,
+        }
+    }
+    pub fn next_i32(&mut self) -> Result<i32> {
+        match self {
+            Self::Seeded(random) => Ok(random.next_i32()),
+            Self::Crypto(random) => random.next_i32(),
+        }
+    }
+    pub fn next_double(&mut self) -> Result<f64> {
+        match self {
+            Self::Seeded(random) => Ok(random.next_double()),
+            Self::Crypto(random) => random.next_double(),
+        }
+    }
+    pub fn below(&mut self, max: i32) -> Result<i32> {
+        match self {
+            Self::Seeded(random) => random.below(max).map_err(|_| StreamError::InvalidRange),
+            Self::Crypto(random) => random.below(max),
+        }
+    }
+    pub fn between(&mut self, min: i32, max: i32) -> Result<i32> {
+        match self {
+            Self::Seeded(random) => random
+                .between(min, max)
+                .map_err(|_| StreamError::InvalidRange),
+            Self::Crypto(random) => random.between(min, max),
+        }
+    }
+    pub fn fill_bytes(&mut self, output: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Seeded(random) => {
+                random.fill_bytes(output);
+                Ok(())
+            }
+            Self::Crypto(random) => random.fill_bytes(output),
+        }
+    }
+}
+
+fn hash_seed(bytes: &[u8; 16]) -> i32 {
+    let hash = Sha256::digest(bytes);
+    i32::from_le_bytes(hash[..4].try_into().expect("SHA-256 output prefix")) & i32::MAX
+}
+fn derived_seed(random: &mut MonoRandom) -> i32 {
+    let mut bytes = [0; 16];
+    random.fill_bytes(&mut bytes);
+    hash_seed(&bytes)
+}
+pub fn sha_seed(random: &mut RandomStream) -> Result<i32> {
+    let mut bytes = [0; 16];
+    random.fill_bytes(&mut bytes)?;
+    Ok(hash_seed(&bytes))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamMode {
+    Simulation,
+    Leaderboard,
+}
+pub struct StreamFactory {
+    pub entropy: Entropy,
+    instances: i32,
+    default_global: Option<MonoRandom>,
+    default_thread: Option<MonoRandom>,
+}
+impl StreamFactory {
+    pub fn new(entropy: Entropy) -> Self {
+        Self {
+            entropy,
+            instances: 0,
+            default_global: None,
+            default_thread: None,
+        }
+    }
+    pub fn instance_count(&self) -> i32 {
+        self.instances
+    }
+    pub fn crypto(&mut self, salt: i32, buffer_bytes: i32) -> Result<BufferedCrypto> {
+        let next = self.instances.wrapping_add(1);
+        let stream = BufferedCrypto::new(salt, buffer_bytes, next, self.entropy.clone())?;
+        self.instances = next;
+        Ok(stream)
+    }
+    /// Reproduce the shipped System.Random() global/thread seed lifecycle.
+    /// This provider is separate from surrogate crop entropy, like the host.
+    pub fn default_seed(&mut self) -> Result<i32> {
+        if self.default_global.is_none() {
+            let mut bytes = [0; 4];
+            getrandom::fill(&mut bytes).map_err(|error| StreamError::Entropy(error.to_string()))?;
+            self.default_global = Some(MonoRandom::new(i32::from_le_bytes(bytes)));
+        }
+        if self.default_thread.is_none() {
+            let seed = self.default_global.as_mut().unwrap().next_i32();
+            self.default_thread = Some(MonoRandom::new(seed));
+        }
+        Ok(self.default_thread.as_mut().unwrap().next_i32())
+    }
+}
+
+#[derive(Clone)]
+pub struct WorldRandoms {
+    pub mode: StreamMode,
+    pub requested_seed: i32,
+    pub resolved_primary_seed: i32,
+    pub primary: MonoRandom,
+    pub various: RandomStream,
+    pub maze: RandomStream,
+    pub snake: RandomStream,
+    pub cactus: RandomStream,
+    pub sunflower: RandomStream,
+    pub pumpkin: RandomStream,
+    pub poly: RandomStream,
+    pub random: RandomStream,
+    pub worldgen: RandomStream,
+    pub bamboo: RandomStream,
+}
+impl fmt::Debug for WorldRandoms {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorldRandoms")
+            .field("mode", &self.mode)
+            .field("requested_seed", &self.requested_seed)
+            .field("resolved_primary_seed", &self.resolved_primary_seed)
+            .finish_non_exhaustive()
+    }
+}
+impl WorldRandoms {
+    pub fn new(seed: i32, mode: StreamMode, factory: &mut StreamFactory) -> Result<Self> {
+        Self::with_resolved_seed(seed, None, mode, factory)
+    }
+    pub fn with_resolved_seed(
+        seed: i32,
+        resolved: Option<i32>,
+        mode: StreamMode,
+        factory: &mut StreamFactory,
+    ) -> Result<Self> {
+        let resolved_primary_seed = if seed >= 0 {
+            if resolved.is_some_and(|value| value != seed) {
+                return Err(StreamError::InvalidRange);
+            }
+            seed
+        } else if let Some(value) = resolved {
+            value
+        } else {
+            factory.default_seed()?
+        };
+        let mut primary = MonoRandom::new(resolved_primary_seed);
+        fn crop(
+            primary: &mut MonoRandom,
+            seed: i32,
+            mode: StreamMode,
+            factory: &mut StreamFactory,
+        ) -> Result<RandomStream> {
+            match mode {
+                StreamMode::Simulation => {
+                    Ok(RandomStream::Seeded(MonoRandom::new(derived_seed(primary))))
+                }
+                StreamMode::Leaderboard => Ok(RandomStream::Crypto(factory.crypto(seed, 4096)?)),
+            }
+        }
+        let various = crop(&mut primary, seed, mode, factory)?;
+        let maze = crop(&mut primary, seed, mode, factory)?;
+        let snake = crop(&mut primary, seed, mode, factory)?;
+        let cactus = crop(&mut primary, seed, mode, factory)?;
+        let sunflower = crop(&mut primary, seed, mode, factory)?;
+        let pumpkin = crop(&mut primary, seed, mode, factory)?;
+        let poly = crop(&mut primary, seed, mode, factory)?;
+        let random = crop(&mut primary, seed, mode, factory)?;
+        let worldgen = RandomStream::Seeded(MonoRandom::new(derived_seed(&mut primary)));
+        let bamboo = crop(&mut primary, seed, mode, factory)?;
+        Ok(Self {
+            mode,
+            requested_seed: seed,
+            resolved_primary_seed,
+            primary,
+            various,
+            maze,
+            snake,
+            cactus,
+            sunflower,
+            pumpkin,
+            poly,
+            random,
+            worldgen,
+            bamboo,
+        })
+    }
+    pub fn next_leaderboard_seed(&mut self) -> Result<i32> {
+        let mut sum = 0_i32;
+        for stream in [
+            &mut self.various,
+            &mut self.sunflower,
+            &mut self.snake,
+            &mut self.random,
+            &mut self.pumpkin,
+            &mut self.poly,
+            &mut self.maze,
+            &mut self.cactus,
+            &mut self.worldgen,
+        ] {
+            sum = sum.wrapping_add(stream.next_i32()?);
+        }
+        Ok(sum.wrapping_abs())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failed_replay_refill_does_not_advance_stream_or_entropy() {
+        let entropy = Entropy::replay(vec![1, 2, 3, 4, 5, 6, 7]);
+        let mut stream = BufferedCrypto::new(11, 8, 1, entropy.clone()).unwrap();
+        let before = stream.snapshot();
+        assert_eq!(stream.next_i32(), Err(StreamError::ReplayExhausted));
+        let after = stream.snapshot();
+        assert_eq!(after.buffer, before.buffer);
+        assert_eq!(after.position, before.position);
+        assert_eq!(after.salt_state, before.salt_state);
+        assert_eq!(entropy.counters().unwrap(), (0, 0));
+        let mut remaining = [0; 7];
+        entropy.fill(&mut remaining).unwrap();
+        assert_eq!(remaining, [1, 2, 3, 4, 5, 6, 7]);
+    }
+    #[test]
+    fn failed_constructor_does_not_consume_an_instance_identity() {
+        let mut factory = StreamFactory::new(Entropy::seeded(1));
+        assert!(factory.crypto(0, i32::MAX).is_err());
+        assert_eq!(factory.instance_count(), 0);
+        assert_eq!(factory.crypto(0, 8).unwrap().snapshot().instance, 1);
+    }
+    #[test]
+    fn restore_rejects_different_constructor_identity() {
+        let entropy = Entropy::seeded(9);
+        let mut first = BufferedCrypto::new(3, 8, 1, entropy.clone()).unwrap();
+        let second = BufferedCrypto::new(3, 8, 2, entropy).unwrap();
+        assert!(first.restore(&second.snapshot()).is_err());
+        assert_eq!(first.snapshot().instance, 1);
+    }
+}

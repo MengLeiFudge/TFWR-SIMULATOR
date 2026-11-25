@@ -1,0 +1,127 @@
+//! ItemBlock arithmetic. The distinction between all-item and single-item
+//! comparisons, unchecked IEEE values and all-or-nothing payments is deliberate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stock {
+    pub items: Vec<f64>,
+}
+
+pub fn math_max(left: f64, right: f64) -> f64 {
+    if left > right || left.is_nan() {
+        left
+    } else {
+        right
+    }
+}
+
+pub fn math_min(left: f64, right: f64) -> f64 {
+    if left < right || left.is_nan() {
+        left
+    } else {
+        right
+    }
+}
+
+impl Stock {
+    pub fn empty(count: usize) -> Self {
+        Self {
+            items: vec![0.0; count],
+        }
+    }
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // Native all-item Contains accepts NaN.
+    pub fn contains(&self, other: Option<&Self>) -> bool {
+        other.is_none_or(|other| {
+            self.items
+                .iter()
+                .enumerate()
+                .all(|(index, have)| !(*have < other.items[index]))
+        })
+    }
+    pub fn contains_item(&self, id: usize, count: f64) -> bool {
+        self.items[id] >= count
+    }
+    pub fn add(&mut self, other: Option<&Self>) {
+        if let Some(other) = other {
+            for (index, have) in self.items.iter_mut().enumerate() {
+                *have += other.items[index];
+            }
+        }
+    }
+    pub fn add_item(&mut self, id: usize, amount: f64) {
+        self.items[id] += amount;
+    }
+    pub fn set(&mut self, id: usize, amount: f64) {
+        self.items[id] = math_max(0.0, amount);
+    }
+    pub fn remove(&mut self, other: Option<&Self>) -> bool {
+        if !self.contains(other) {
+            return false;
+        }
+        self.remove_partially(other);
+        true
+    }
+    pub fn remove_item(&mut self, id: usize, count: f64) -> bool {
+        if self.items[id] < count {
+            return false;
+        }
+        self.items[id] -= count;
+        true
+    }
+    pub fn remove_partially(&mut self, other: Option<&Self>) {
+        if let Some(other) = other {
+            for (index, have) in self.items.iter_mut().enumerate() {
+                *have = math_max(0.0, *have - other.items[index]);
+            }
+        }
+    }
+    pub fn clear(&mut self) {
+        self.items.fill(0.0);
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.iter().all(|value| *value == 0.0)
+    }
+    pub fn truncate(&mut self) {
+        for value in &mut self.items {
+            *value = value.trunc();
+        }
+    }
+    pub fn ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(|(id, value)| (*value > 0.0).then_some(id))
+    }
+    pub fn scaled(&self, multiplier: f64) -> Option<Self> {
+        (multiplier != 0.0).then(|| Self {
+            items: self.items.iter().map(|value| value * multiplier).collect(),
+        })
+    }
+    pub fn divided(&self, divisor: f64) -> Option<Self> {
+        (divisor != 0.0).then(|| Self {
+            items: self.items.iter().map(|value| value / divisor).collect(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failed_payment_is_atomic() {
+        let mut stock = Stock {
+            items: vec![5.0, 1.0],
+        };
+        assert!(!stock.remove(Some(&Stock {
+            items: vec![2.0, 2.0]
+        })));
+        assert_eq!(stock.items, vec![5.0, 1.0]);
+    }
+    #[test]
+    fn zero_scale_is_null_and_nan_comparison_is_native() {
+        let stock = Stock {
+            items: vec![f64::NAN],
+        };
+        assert!(stock.contains(Some(&Stock { items: vec![1.0] })));
+        assert!(!stock.contains_item(0, 1.0));
+        assert!(stock.scaled(-0.0).is_none());
+    }
+}

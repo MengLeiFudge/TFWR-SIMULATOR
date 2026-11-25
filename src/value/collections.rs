@@ -1,0 +1,753 @@
+use super::*;
+
+fn prime(minimum: usize) -> usize {
+    const PRIMES: &[usize] = &[
+        3, 7, 11, 17, 23, 29, 37, 47, 59, 71, 89, 107, 131, 163, 197, 239, 293, 353, 431, 521, 631,
+        761, 919, 1103, 1327, 1597, 1931, 2333, 2801, 3371, 4049, 4861, 5839, 7013, 8419, 10103,
+        12143, 14591, 17519, 21023, 25229, 30293, 36353, 43627, 52361, 62851, 75431, 90523, 108631,
+        130363, 156437, 187751, 225307, 270371, 324449, 389357, 467237, 560689, 672827, 807403,
+        968897, 1162687, 1395263, 1674319, 2009191, 2411033, 2893249, 3471899, 4166287, 4999559,
+        5999471, 7199369,
+    ];
+    if let Some(prime) = PRIMES.iter().copied().find(|prime| *prime >= minimum) {
+        return prime;
+    }
+    let mut candidate = minimum | 1;
+    loop {
+        let mut divisor = 3;
+        let mut valid = true;
+        while divisor <= candidate / divisor {
+            if candidate.is_multiple_of(divisor) {
+                valid = false;
+                break;
+            }
+            divisor += 2;
+        }
+        if valid && !(candidate - 1).is_multiple_of(101) {
+            return candidate;
+        }
+        candidate += 2;
+    }
+}
+
+impl Table {
+    pub(super) fn new(is_set: bool, capacity: usize) -> Self {
+        Self {
+            entries: vec![],
+            buckets: if capacity == 0 {
+                vec![]
+            } else {
+                vec![None; prime(capacity)]
+            },
+            free: vec![],
+            count: 0,
+            version: 0,
+            is_set,
+        }
+    }
+    fn resize(&mut self) {
+        let capacity = prime(if self.buckets.is_empty() {
+            3
+        } else {
+            self.entries.len() * 2
+        });
+        self.buckets = vec![None; capacity];
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            if let Some(entry) = entry {
+                let bucket = entry.hash as usize % capacity;
+                entry.next = self.buckets[bucket];
+                self.buckets[bucket] = Some(index);
+            }
+        }
+    }
+    fn insert_new(&mut self, key: Value, value: Value, hash: i32) {
+        if self.buckets.is_empty()
+            || (self.free.is_empty() && self.entries.len() == self.buckets.len())
+        {
+            self.resize();
+        }
+        let index = if let Some(index) = self.free.pop() {
+            index
+        } else {
+            self.entries.push(None);
+            self.entries.len() - 1
+        };
+        let bucket = hash as usize % self.buckets.len();
+        self.entries[index] = Some(Entry {
+            key,
+            value,
+            hash,
+            next: self.buckets[bucket],
+        });
+        self.buckets[bucket] = Some(index);
+        self.count += 1;
+    }
+    fn remove_slot(&mut self, index: usize) -> Value {
+        let entry = self.entries[index].take().unwrap();
+        let bucket = entry.hash as usize % self.buckets.len();
+        if self.buckets[bucket] == Some(index) {
+            self.buckets[bucket] = entry.next;
+        } else {
+            let mut previous = self.buckets[bucket].unwrap();
+            while self.entries[previous].as_ref().unwrap().next != Some(index) {
+                previous = self.entries[previous].as_ref().unwrap().next.unwrap();
+            }
+            self.entries[previous].as_mut().unwrap().next = entry.next;
+        }
+        self.count -= 1;
+        self.version = self.version.wrapping_add(1);
+        if self.is_set && self.count == 0 {
+            self.entries.clear();
+            self.free.clear();
+            self.buckets.fill(None);
+        } else {
+            self.free.push(index);
+        }
+        entry.value
+    }
+}
+
+impl Heap {
+    pub fn dict(&mut self) -> Value {
+        self.alloc(Object::Dict(Table::new(false, 0)))
+    }
+    pub fn dict_with_capacity(&mut self, capacity: usize) -> Value {
+        self.alloc(Object::Dict(Table::new(false, capacity)))
+    }
+    pub fn set(&mut self) -> Value {
+        self.alloc(Object::Set(Table::new(true, 0)))
+    }
+    pub fn set_with_capacity(&mut self, capacity: usize) -> Value {
+        self.alloc(Object::Set(Table::new(true, capacity)))
+    }
+    pub fn function(&mut self, function: Function) -> Value {
+        self.alloc(Object::Function(function))
+    }
+    pub fn module(&mut self, module: Module) -> Value {
+        self.alloc(Object::Module(module))
+    }
+    pub fn table_entries(&self, value: Value) -> Result<Vec<(Value, Value)>> {
+        Ok(self
+            .table(value)?
+            .entries
+            .iter()
+            .flatten()
+            .map(|entry| (entry.key, entry.value))
+            .collect())
+    }
+    fn table(&self, value: Value) -> Result<&Table> {
+        match self.get(value) {
+            Some(Object::Dict(table) | Object::Set(table)) => Ok(table),
+            _ => Err(ValueError::new("error_wrong_args")),
+        }
+    }
+    fn table_mut(&mut self, value: Value) -> Result<&mut Table> {
+        match self.get_mut(value) {
+            Some(Object::Dict(table) | Object::Set(table)) => Ok(table),
+            _ => Err(ValueError::new("error_wrong_args")),
+        }
+    }
+    pub fn table_slot(&self, container: Value, key: Value) -> Result<Option<usize>> {
+        let table = self.table(container)?;
+        if matches!(key, Value::Null) && !table.is_set {
+            return Err(ValueError::new("ArgumentNullException"));
+        }
+        if table.buckets.is_empty() {
+            return Ok(None);
+        }
+        let hash = if matches!(key, Value::Null) {
+            0
+        } else {
+            self.hash(key)? & i32::MAX
+        };
+        let mut slot = table.buckets[hash as usize % table.buckets.len()];
+        while let Some(index) = slot {
+            let entry = table.entries[index].as_ref().unwrap();
+            if entry.hash == hash {
+                let mut steps = -1;
+                if if matches!(entry.key, Value::Null) {
+                    matches!(key, Value::Null)
+                } else {
+                    self.py_equals(entry.key, key, &mut steps)?
+                } {
+                    return Ok(Some(index));
+                }
+            }
+            slot = entry.next;
+        }
+        Ok(None)
+    }
+    pub fn dict_get(&self, dict: Value, key: Value) -> Result<Option<Value>> {
+        Ok(self.table_slot(dict, key)?.map(|index| {
+            self.table(dict).unwrap().entries[index]
+                .as_ref()
+                .unwrap()
+                .value
+        }))
+    }
+    /// Existing PyObjectBox values change without invalidating dictionary iterators.
+    pub fn dict_set(&mut self, dict: Value, key: Value, value: Value) -> Result<()> {
+        self.ensure_key(key)?;
+        if let Some(index) = self.table_slot(dict, key)? {
+            self.table_mut(dict)?.entries[index].as_mut().unwrap().value = value;
+            return Ok(());
+        }
+        self.dict_insert(dict, key, value)
+    }
+    /// Raw dictionary indexer used by dict literals/copies; overwrites invalidate.
+    pub fn dict_insert(&mut self, dict: Value, key: Value, value: Value) -> Result<()> {
+        if matches!(key, Value::Null) {
+            return Err(ValueError::new("ArgumentNullException"));
+        }
+        self.ensure_key(key)?;
+        self.table_mut(dict)?.version = self.table(dict)?.version.wrapping_add(1);
+        if let Some(index) = self.table_slot(dict, key)? {
+            self.table_mut(dict)?.entries[index].as_mut().unwrap().value = value;
+        } else {
+            let hash = self.hash(key)? & i32::MAX;
+            self.table_mut(dict)?.insert_new(key, value, hash);
+        }
+        Ok(())
+    }
+    pub fn set_insert(&mut self, set: Value, key: Value) -> Result<bool> {
+        self.ensure_key(key)?;
+        if self.table_slot(set, key)?.is_some() {
+            return Ok(false);
+        }
+        let hash = if matches!(key, Value::Null) {
+            0
+        } else {
+            self.hash(key)? & i32::MAX
+        };
+        let table = self.table_mut(set)?;
+        table.insert_new(key, Value::None, hash);
+        table.version = table.version.wrapping_add(1);
+        Ok(true)
+    }
+    pub fn table_remove(&mut self, table: Value, key: Value) -> Result<Option<Value>> {
+        Ok(self
+            .table_slot(table, key)?
+            .map(|index| self.table_mut(table).unwrap().remove_slot(index)))
+    }
+    pub fn contains(&self, container: Value, needle: Value, steps: &mut i32) -> Result<bool> {
+        if self.is_string(container) {
+            *steps = steps.wrapping_add(self.sequence_count(container)?);
+            let Some(needle) = self.text_units(needle) else {
+                return Err(ValueError::new("error_in_string"));
+            };
+            let haystack = self.text_units(container).unwrap();
+            return Ok(super::contains_utf16(&haystack, &needle));
+        }
+        match self.get(container) {
+            Some(Object::Range(range)) => {
+                if let Some(number) = needle.number() {
+                    Ok(range.contains_number(number, steps))
+                } else {
+                    *steps = steps.wrapping_add(8);
+                    Ok(false)
+                }
+            }
+            Some(Object::Dict(_) | Object::Set(_)) => {
+                Ok(self.table_slot(container, needle)?.is_some())
+            }
+            Some(Object::List(elements) | Object::Tuple(elements) | Object::Sequence(elements)) => {
+                for element in elements {
+                    if self.py_equals(needle, *element, steps)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Err(ValueError::new("error_bad_unary_operator")),
+        }
+    }
+    pub fn iterator(&self, value: Value) -> Result<ValueIterator> {
+        let kind = if self.is_sequence(value) {
+            match self.get(value) {
+                Some(Object::Range(range)) => IterKind::Range(range.iter()),
+                _ => IterKind::Sequence,
+            }
+        } else {
+            match self.get(value) {
+                Some(Object::Dict(table) | Object::Set(table)) => IterKind::Table {
+                    version: table.version,
+                },
+                Some(Object::Bag { fields, .. }) => IterKind::Namespace {
+                    store: *fields,
+                    version: self.store(*fields).version,
+                },
+                _ => return Err(ValueError::new("error_for_requires_iterable")),
+            }
+        };
+        Ok(ValueIterator {
+            source: value,
+            index: -1,
+            kind,
+            start: -1,
+            end: -1,
+        })
+    }
+    pub fn next(&self, iterator: &mut ValueIterator) -> Result<Option<Value>> {
+        match &mut iterator.kind {
+            IterKind::Range(range) => Ok(range.next().map(Value::Number)),
+            IterKind::Sequence => {
+                iterator.index = iterator.index.wrapping_add(1);
+                if iterator.index < self.sequence_count(iterator.source)? {
+                    Ok(Some(self.sequence_at(iterator.source, iterator.index)?))
+                } else {
+                    Ok(None)
+                }
+            }
+            IterKind::Table { version } => {
+                let table = self.table(iterator.source)?;
+                if table.version != *version {
+                    return Err(ValueError {
+                        key: "error_collection_changed_size_during_iteration",
+                        start: iterator.start,
+                        end: iterator.end,
+                    });
+                }
+                loop {
+                    iterator.index = iterator.index.wrapping_add(1);
+                    let Some(entry) = table.entries.get(iterator.index as usize) else {
+                        return Ok(None);
+                    };
+                    if let Some(entry) = entry {
+                        return Ok(Some(entry.key));
+                    }
+                }
+            }
+            IterKind::Namespace { store, version } => {
+                let store = self.store(*store);
+                if store.version != *version {
+                    return Err(ValueError {
+                        key: "error_collection_changed_size_during_iteration",
+                        start: iterator.start,
+                        end: iterator.end,
+                    });
+                }
+                iterator.index = iterator.index.wrapping_add(1);
+                Ok(store
+                    .fields
+                    .get(iterator.index as usize)
+                    .map(|binding| binding.value))
+            }
+        }
+    }
+    pub fn materialize(&self, value: Value) -> Result<Vec<Value>> {
+        let mut values = vec![];
+        let mut iterator = self.iterator(value)?;
+        while let Some(value) = self.next(&mut iterator)? {
+            values.push(value);
+        }
+        Ok(values)
+    }
+    fn index_number(
+        &self,
+        value: Value,
+        count: i32,
+        indices: &[Value],
+        start: bool,
+    ) -> Result<f64> {
+        let mut number = if matches!(value, Value::None) {
+            let negative = indices.len() == 3
+                && mono_i32(
+                    indices[2]
+                        .number()
+                        .ok_or_else(|| ValueError::new("InvalidCastException"))?,
+                ) < 0;
+            if negative == start {
+                f64::from(count)
+            } else {
+                -1.0
+            }
+        } else {
+            value
+                .number()
+                .ok_or_else(|| ValueError::new("InvalidCastException"))?
+        };
+        if number < 0.0 && !matches!(value, Value::None) {
+            number += f64::from(count);
+        }
+        Ok(number)
+    }
+    pub fn index(
+        &mut self,
+        container: Value,
+        indices: &[Value],
+        steps: &mut i32,
+        set: Option<Value>,
+    ) -> Result<Value> {
+        let set = set.filter(|value| !matches!(value, Value::Null));
+        if matches!(self.get(container), Some(Object::Dict(_))) {
+            if indices.len() != 1 {
+                return Err(ValueError::new("error_slice_dict"));
+            }
+            let key = indices[0];
+            self.ensure_key(key)?;
+            if self.table_slot(container, key)?.is_none() && set.is_none() {
+                return Err(ValueError::new("error_key"));
+            }
+            *steps = 1.max(self.size(key)?);
+            if let Some(value) = set {
+                self.dict_set(container, key, value)?;
+            }
+            return self
+                .dict_get(container, key)?
+                .ok_or_else(|| ValueError::new("KeyNotFoundException"));
+        }
+        if !self.is_sequence(container) {
+            return Err(ValueError::new("error_index_on_non_indexable"));
+        }
+        if indices.is_empty() {
+            return Err(ValueError::new("error_index_out_of_bounds2"));
+        }
+        if !indices
+            .iter()
+            .all(|value| value.number().is_some() || matches!(value, Value::None))
+            && (indices.len() < 3 || !matches!(indices[2], Value::None))
+        {
+            return Err(ValueError::new("error_index"));
+        }
+        let count = self.sequence_count(container)?;
+        let mut start = self.index_number(indices[0], count, indices, true)?;
+        if indices.len() == 1 {
+            if matches!(indices[0], Value::None) {
+                return Err(ValueError::new("error_index"));
+            }
+            if start < 0.0 || start >= f64::from(count) || start.is_nan() {
+                return Err(ValueError::new("error_index_out_of_bounds"));
+            }
+            *steps = 1;
+            let index = mono_i32(start);
+            if let Some(value) = set {
+                match self.get_mut(container) {
+                    Some(Object::List(elements)) => elements[index as usize] = value,
+                    Some(Object::Tuple(_)) => return Err(ValueError::new("error_index_on_tuple")),
+                    _ => return Err(ValueError::new("error_index")),
+                }
+            }
+            return self
+                .sequence_at(container, index)
+                .map_err(|_| ValueError::new("error_index_out_of_bounds2"));
+        }
+        let mut stop = self.index_number(indices[1], count, indices, false)?;
+        let step = if indices.len() == 3 {
+            indices[2]
+                .number()
+                .ok_or_else(|| ValueError::new("InvalidCastException"))?
+        } else {
+            1.0
+        };
+        if step == 0.0 {
+            return Err(ValueError::new("error_zero_step"));
+        }
+        if step > 0.0 {
+            start = mono_max(start, 0.0);
+            stop = mono_min(stop, f64::from(count));
+        } else {
+            stop = mono_max(stop, -1.0);
+            start = mono_min(start, f64::from(count - 1));
+        }
+        let mut elements = vec![];
+        let mut index = start;
+        while index >= 0.0
+            && index < f64::from(count)
+            && ((step >= 0.0 && index < stop) || (step < 0.0 && index > stop))
+        {
+            elements.push(
+                self.sequence_at(container, mono_i32(index))
+                    .map_err(|_| ValueError::new("error_index_out_of_bounds2"))?,
+            );
+            index += step;
+        }
+        *steps = 1.max(elements.len() as i32);
+        Ok(if matches!(self.get(container), Some(Object::Tuple(_))) {
+            self.tuple(elements)
+        } else if self.is_string(container) {
+            let mut text = vec![];
+            for value in elements {
+                text.extend(self.text_units(value).unwrap());
+            }
+            self.text(text)
+        } else {
+            self.list(elements)
+        })
+    }
+    pub fn append(&mut self, list: Value, item: Value) -> Result<Costed> {
+        if matches!(item, Value::Null) {
+            return Err(ValueError::new("error_wrong_args"));
+        }
+        let Some(Object::List(elements)) = self.get_mut(list) else {
+            return Err(ValueError::new("error_wrong_args"));
+        };
+        elements.push(item);
+        Ok(Costed {
+            value: Value::None,
+            steps: 1,
+        })
+    }
+    pub fn add(&mut self, set: Value, item: Value) -> Result<Costed> {
+        if !matches!(self.get(set), Some(Object::Set(_))) || matches!(item, Value::Null) {
+            return Err(ValueError::new("error_wrong_args"));
+        }
+        self.set_insert(set, item)?;
+        Ok(Costed {
+            value: Value::None,
+            steps: self.size(item)?,
+        })
+    }
+    pub fn remove(&mut self, container: Value, item: Value) -> Result<Costed> {
+        if matches!(self.get(container), Some(Object::List(_) | Object::Set(_)))
+            && matches!(item, Value::Null)
+        {
+            return Err(ValueError::new("error_wrong_args"));
+        }
+        match self.get(container) {
+            Some(Object::List(elements)) => {
+                let mut steps = 0;
+                let mut found = None;
+                for (index, value) in elements.iter().enumerate() {
+                    if self.py_equals(*value, item, &mut steps)? {
+                        found = Some(index);
+                        break;
+                    }
+                }
+                let index = found.ok_or_else(|| ValueError::new("error_list_element_not_found"))?;
+                let Some(Object::List(elements)) = self.get_mut(container) else {
+                    unreachable!()
+                };
+                elements.remove(index);
+                steps = steps.wrapping_add((elements.len() - index) as i32);
+                Ok(Costed {
+                    value: Value::None,
+                    steps,
+                })
+            }
+            Some(Object::Set(_)) => {
+                if self.table_remove(container, item)?.is_none() {
+                    return Err(ValueError::new("error_set_element_not_found"));
+                }
+                Ok(Costed {
+                    value: Value::None,
+                    steps: self.size(item)?,
+                })
+            }
+            _ => Err(ValueError::new("error_remove_on_non_list_or_set")),
+        }
+    }
+    pub fn pop(&mut self, container: Value, index: Option<Value>) -> Result<Costed> {
+        match self.get(container) {
+            Some(Object::List(elements)) => {
+                let mut position = if let Some(value) = index {
+                    mono_i32(
+                        value
+                            .number()
+                            .ok_or_else(|| ValueError::new("error_wrong_args"))?
+                            .floor(),
+                    )
+                } else {
+                    -1
+                };
+                let count = elements.len() as i32;
+                if position < 0 {
+                    position = position.wrapping_add(count);
+                }
+                if position < 0 || position >= count {
+                    return Err(ValueError::new("error_index_out_of_bounds"));
+                }
+                let Some(Object::List(elements)) = self.get_mut(container) else {
+                    unreachable!()
+                };
+                let value = elements.remove(position as usize);
+                Ok(Costed {
+                    value,
+                    steps: count - position,
+                })
+            }
+            Some(Object::Dict(_)) => {
+                let key = index.ok_or_else(|| ValueError::new("error_wrong_number_args"))?;
+                if matches!(key, Value::Null) {
+                    return Err(ValueError::new("error_wrong_args"));
+                }
+                let value = self
+                    .table_remove(container, key)?
+                    .ok_or_else(|| ValueError::new("error_set_element_not_found"))?;
+                Ok(Costed {
+                    value,
+                    steps: self.size(key)?,
+                })
+            }
+            _ => Err(ValueError::new("error_pop_on_non_dict_or_list")),
+        }
+    }
+    pub fn insert(&mut self, list: Value, index: f64, item: Value) -> Result<Costed> {
+        if matches!(item, Value::Null) {
+            return Err(ValueError::new("error_wrong_args"));
+        }
+        let Some(Object::List(elements)) = self.get_mut(list) else {
+            return Err(ValueError::new("error_wrong_args"));
+        };
+        let count = elements.len() as i32;
+        let mut position = mono_i32(index.floor());
+        if position < 0 {
+            position = position.wrapping_add(count);
+        }
+        if position < 0 || position > count {
+            return Err(ValueError::new("error_index_out_of_bounds"));
+        }
+        let steps = count - position + 1;
+        elements.insert(position as usize, item);
+        Ok(Costed {
+            value: Value::None,
+            steps,
+        })
+    }
+    pub fn concat(&mut self, left: Value, right: Value) -> Result<Costed> {
+        if self.is_string(left) && self.is_string(right) {
+            let mut units = self.text_units(left).unwrap();
+            units.extend(self.text_units(right).unwrap());
+            let steps = 1.max(units.len() as i32);
+            return Ok(Costed {
+                value: self.text(units),
+                steps,
+            });
+        }
+        let tuple = matches!(self.get(left), Some(Object::Tuple(_)));
+        if tuple && !matches!(self.get(right), Some(Object::Tuple(_))) {
+            return Err(ValueError::new("error_bad_bin_operator"));
+        }
+        if !tuple && !matches!(self.get(left), Some(Object::List(_))) {
+            return Err(ValueError::new("error_bad_bin_operator"));
+        }
+        if !self.is_sequence(right) {
+            return Err(ValueError::new("error_bad_bin_operator"));
+        }
+        let mut elements = self.materialize(left)?;
+        elements.extend(self.materialize(right)?);
+        let steps = 1.max(elements.len() as i32);
+        Ok(Costed {
+            value: if tuple {
+                self.tuple(elements)
+            } else {
+                self.list(elements)
+            },
+            steps,
+        })
+    }
+    pub fn inplace_add(&mut self, left: Value, right: Value) -> Result<Costed> {
+        if let (Some(left), Some(right)) = (left.number(), right.number()) {
+            return Ok(Costed {
+                value: Value::Number(left + right),
+                steps: 1,
+            });
+        }
+        if matches!(self.get(left), Some(Object::List(_))) {
+            if self.iterator(right).is_err() {
+                return Err(ValueError::new("error_bad_bin_operator"));
+            }
+            let extra = self.materialize(right)?;
+            let steps = extra.len() as i32;
+            let Some(Object::List(elements)) = self.get_mut(left) else {
+                unreachable!()
+            };
+            elements.extend(extra);
+            return Ok(Costed { value: left, steps });
+        }
+        let mut result = self.concat(left, right)?;
+        result.steps = self.sequence_count(result.value)?;
+        Ok(result)
+    }
+    pub fn list_constructor(&mut self, input: Option<Value>) -> Result<Costed> {
+        let Some(input) = input else {
+            return Ok(Costed {
+                value: self.list(vec![]),
+                steps: 1,
+            });
+        };
+        if self.iterator(input).is_err() {
+            return Err(ValueError::new("error_wrong_args"));
+        }
+        if self.is_sequence(input) && self.sequence_count(input)? > 100000 {
+            return Err(ValueError::new("error_sequence_too_large"));
+        }
+        let elements = self.materialize(input)?;
+        let steps = 1 + elements.len() as i32;
+        Ok(Costed {
+            value: self.list(elements),
+            steps,
+        })
+    }
+    pub fn set_constructor(&mut self, input: Option<Value>) -> Result<Costed> {
+        let Some(input) = input else {
+            return Ok(Costed {
+                value: self.set(),
+                steps: 1,
+            });
+        };
+        if self.iterator(input).is_err() {
+            return Err(ValueError::new("error_wrong_args"));
+        }
+        if self.is_sequence(input) && self.sequence_count(input)? > 100000 {
+            return Err(ValueError::new("error_sequence_too_large"));
+        }
+        let capacity = if matches!(
+            self.get(input),
+            Some(Object::List(_) | Object::Set(_) | Object::Dict(_))
+        ) {
+            self.count(input)? as usize
+        } else {
+            0
+        };
+        let elements = self.materialize(input)?;
+        let set = self.set_with_capacity(capacity);
+        if self.table(set)?.buckets.is_empty() {
+            self.table_mut(set)?.resize();
+        }
+        for value in elements {
+            self.set_insert(set, value)?;
+        }
+        let table = self.table_mut(set)?;
+        if table.count > 0 && table.buckets.len() / table.count > 3 {
+            table.buckets = vec![None; prime(table.count)];
+            for (index, entry) in table.entries.iter_mut().enumerate() {
+                if let Some(entry) = entry {
+                    let bucket = entry.hash as usize % table.buckets.len();
+                    entry.next = table.buckets[bucket];
+                    table.buckets[bucket] = Some(index);
+                }
+            }
+        }
+        Ok(Costed {
+            value: set,
+            steps: 1 + self.count(set)?,
+        })
+    }
+    pub fn dict_constructor(&mut self, input: Option<Value>) -> Result<Costed> {
+        let capacity = if let Some(input) = input {
+            if !matches!(self.get(input), Some(Object::Dict(_))) {
+                return Err(ValueError::new("error_wrong_args"));
+            }
+            self.count(input)? as usize
+        } else {
+            0
+        };
+        let dict = self.dict_with_capacity(capacity);
+        if let Some(input) = input {
+            for (key, value) in self.table_entries(input)? {
+                self.dict_insert(dict, key, value)?;
+            }
+        }
+        Ok(Costed {
+            value: dict,
+            steps: 1 + 2 * self.count(dict)?,
+        })
+    }
+}
+
+fn mono_max(a: f64, b: f64) -> f64 {
+    if a > b || a.is_nan() { a } else { b }
+}
+fn mono_min(a: f64, b: f64) -> f64 {
+    if a < b || a.is_nan() { a } else { b }
+}

@@ -1,0 +1,14 @@
+/target/
+/.tfwr/
+/.venv/
+/.local-tests/
+__pycache__/
+*.py[cod]
+*.assets
+*.exe
+*.dll
+*.pdb
+*.tsv
+data.json
+binding.json
+request.json

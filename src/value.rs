@@ -1,0 +1,1277 @@
+//! Script values have cheap handles and arena-owned mutable objects. Structural
+//! equality deliberately retains the game's asymmetric sequence rules.
+use crate::{
+    numeric::mono_i32,
+    script::{RangeIter, ScriptRange, number_compare, number_hash},
+};
+use std::collections::HashMap;
+
+mod collections;
+mod copy;
+mod display;
+mod gc;
+mod names;
+#[cfg(test)]
+mod tests;
+pub mod verify;
+pub use copy::{CloneMap, ScopeCloner};
+pub use display::ValueFormatter;
+pub use gc::{Collection, ScopeRoots};
+
+/// Ordinal search over UTF-16 code units, including unpaired surrogates.
+pub fn contains_utf16(text: &[u16], pattern: &[u16]) -> bool {
+    match pattern {
+        [] => return true,
+        [one] => return text.contains(one),
+        _ if pattern.len() > text.len() => return false,
+        _ => {}
+    }
+    if text.len() < 256 || pattern.len() < 4 {
+        return text.windows(pattern.len()).any(|window| window == pattern);
+    }
+    // Horspool shifts keyed on the low byte. Collisions can shorten a skip,
+    // while the full UTF-16 comparison determines every actual match.
+    let last = pattern.len() - 1;
+    let mut skip = [pattern.len(); 256];
+    for (i, unit) in pattern[..last].iter().enumerate() {
+        skip[(*unit & 255) as usize] = last - i;
+    }
+    let mut end = last;
+    while end < text.len() {
+        let unit = text[end];
+        if unit == pattern[last] && text[end - last..end] == pattern[..last] {
+            return true;
+        }
+        end += skip[(unit & 255) as usize];
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ObjId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StoreId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Value {
+    Null,
+    None,
+    Number(f64),
+    Bool(bool),
+    Char(u16),
+    Direction(u8),
+    Resource {
+        category: u8,
+        index: u32,
+    },
+    /// GroundSO's script equality/hash use its name; tuple hashing instead uses
+    /// the retained managed wrapper identity. Variant 0 is the catalogue asset.
+    Ground {
+        index: u32,
+        variant: u32,
+        name_hash: i32,
+    },
+    Object(ObjId),
+    Unassigned,
+}
+
+impl Value {
+    pub fn ground(index: u32, variant: u32, name: &str) -> Self {
+        Self::Ground {
+            index,
+            variant,
+            name_hash: string_hash_units(name.encode_utf16()),
+        }
+    }
+    pub fn resource(self) -> Option<(u8, u32)> {
+        match self {
+            Self::Resource { category, index } => Some((category, index)),
+            Self::Ground { index, .. } => Some((2, index)),
+            _ => None,
+        }
+    }
+    pub fn number(self) -> Option<f64> {
+        match self {
+            Self::Number(x) => Some(x),
+            Self::Bool(x) => Some(f64::from(x)),
+            _ => None,
+        }
+    }
+    pub fn object(self) -> Option<ObjId> {
+        if let Self::Object(id) = self {
+            Some(id)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValueError {
+    pub key: &'static str,
+    pub start: i32,
+    pub end: i32,
+}
+impl ValueError {
+    pub fn new(key: &'static str) -> Self {
+        Self {
+            key,
+            start: -1,
+            end: -1,
+        }
+    }
+}
+pub type Result<T> = std::result::Result<T, ValueError>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Costed {
+    pub value: Value,
+    pub steps: i32,
+}
+
+#[derive(Clone, Debug)]
+pub enum Implementation {
+    Script { module: u32, node: usize },
+    Builtin { index: u16 },
+}
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub name: String,
+    pub implementation: Implementation,
+    pub lexical_scope: Option<u32>,
+    pub method_object: Option<Value>,
+    pub is_free: bool,
+}
+#[derive(Clone, Debug)]
+pub struct Module {
+    pub name: String,
+    pub fields: StoreId,
+    pub fully_initialized: bool,
+}
+#[derive(Clone, Debug)]
+pub struct DroneHandle {
+    pub id: i32,
+    pub generation: i32,
+    pub return_value: Option<Value>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Binding {
+    pub name: String,
+    pub symbol: u32,
+    pub value: Value,
+    pub is_static: bool,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Namespace {
+    pub fields: Vec<Binding>,
+    index: HashMap<u32, usize, std::hash::BuildHasherDefault<names::SymbolHasher>>,
+    pub version: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub key: Value,
+    pub value: Value,
+    hash: i32,
+    next: Option<usize>,
+}
+#[derive(Clone, Debug)]
+pub struct Table {
+    entries: Vec<Option<Entry>>,
+    buckets: Vec<Option<usize>>,
+    free: Vec<usize>,
+    pub count: usize,
+    pub version: u32,
+    is_set: bool,
+}
+
+/// Owned, versioned table state. Indices are engine slots, never pointers.
+/// `buckets.len()` is the semantic capacity; Vec allocator capacity is not.
+#[derive(Clone, Debug)]
+pub struct TableSnapshotV1 {
+    pub format_version: u32,
+    pub entries: Vec<Option<TableEntryV1>>,
+    pub buckets: Vec<Option<usize>>,
+    /// Stack order, with the next reusable slot last.
+    pub free: Vec<usize>,
+    pub count: usize,
+    pub version: u32,
+    pub is_set: bool,
+}
+#[derive(Clone, Debug)]
+pub struct TableEntryV1 {
+    pub key: Value,
+    pub value: Value,
+    pub hash: i32,
+    pub next: Option<usize>,
+}
+#[derive(Clone, Debug)]
+pub struct NamespaceSnapshotV1 {
+    pub format_version: u32,
+    pub fields: Vec<(String, Value, bool)>,
+    pub version: u32,
+}
+
+impl Heap {
+    pub fn is_live_store(&self, id: StoreId) -> bool {
+        self.stores.get(id.0 as usize).is_some_and(Option::is_some)
+    }
+    pub fn is_live_value(&self, value: Value) -> bool {
+        value
+            .object()
+            .is_none_or(|id| self.objects.get(id.0 as usize).is_some_and(Option::is_some))
+    }
+    pub fn table_snapshot_v1(&self, value: Value) -> Result<TableSnapshotV1> {
+        let Some(Object::Dict(table) | Object::Set(table)) = self.get(value) else {
+            return Err(ValueError::new("invalid_table_snapshot"));
+        };
+        Ok(TableSnapshotV1 {
+            format_version: 1,
+            entries: table
+                .entries
+                .iter()
+                .map(|e| {
+                    e.as_ref().map(|e| TableEntryV1 {
+                        key: e.key,
+                        value: e.value,
+                        hash: e.hash,
+                        next: e.next,
+                    })
+                })
+                .collect(),
+            buckets: table.buckets.clone(),
+            free: table.free.clone(),
+            count: table.count,
+            version: table.version,
+            is_set: table.is_set,
+        })
+    }
+    /// Two-pass graph hydration: allocate all objects/stores first, then replace
+    /// a dict/set placeholder with this exact state. Does not hash/reinsert keys,
+    /// draw RNG, execute code or change version. Invalid input leaves it intact.
+    /// The codec must separately validate legal hashable graph shapes and bind
+    /// native resource hashes before exposing the completed graph to the VM.
+    pub fn import_table_v1(&mut self, target: Value, state: TableSnapshotV1) -> Result<()> {
+        let invalid = || ValueError::new("invalid_table_snapshot");
+        let Some(Object::Dict(destination) | Object::Set(destination)) = self.get(target) else {
+            return Err(invalid());
+        };
+        if state.format_version != 1
+            || state.is_set != destination.is_set
+            || state.entries.len() > state.buckets.len()
+            || state.count > state.entries.len()
+            || state.free.len() != state.entries.len() - state.count
+        {
+            return Err(invalid());
+        }
+        let mut seen = vec![false; state.entries.len()];
+        let mut count = 0;
+        for (bucket, head) in state.buckets.iter().enumerate() {
+            let mut next = *head;
+            while let Some(index) = next {
+                let entry = state
+                    .entries
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(invalid)?;
+                if seen[index]
+                    || entry.hash < 0
+                    || entry.hash as usize % state.buckets.len() != bucket
+                    || !self.is_live_value(entry.key)
+                    || !self.is_live_value(entry.value)
+                    || (!state.is_set && entry.key == Value::Null)
+                {
+                    return Err(invalid());
+                }
+                seen[index] = true;
+                count += 1;
+                next = entry.next;
+            }
+        }
+        if count != state.count {
+            return Err(invalid());
+        }
+        for index in &state.free {
+            if *index >= seen.len() || seen[*index] || state.entries[*index].is_some() {
+                return Err(invalid());
+            }
+            seen[*index] = true;
+        }
+        if seen.iter().any(|seen| !seen) {
+            return Err(invalid());
+        }
+        let Some(Object::Dict(destination) | Object::Set(destination)) = self.get_mut(target)
+        else {
+            return Err(invalid());
+        };
+        *destination = Table {
+            entries: state
+                .entries
+                .into_iter()
+                .map(|e| {
+                    e.map(|e| Entry {
+                        key: e.key,
+                        value: e.value,
+                        hash: e.hash,
+                        next: e.next,
+                    })
+                })
+                .collect(),
+            buckets: state.buckets,
+            free: state.free,
+            count: state.count,
+            version: state.version,
+            is_set: state.is_set,
+        };
+        Ok(())
+    }
+    pub fn namespace_snapshot_v1(&self, id: StoreId) -> Result<NamespaceSnapshotV1> {
+        if !self.is_live_store(id) {
+            return Err(ValueError::new("invalid_namespace_snapshot"));
+        }
+        let store = self.store(id);
+        Ok(NamespaceSnapshotV1 {
+            format_version: 1,
+            version: store.version,
+            fields: store
+                .fields
+                .iter()
+                .map(|b| (b.name.clone(), b.value, b.is_static))
+                .collect(),
+        })
+    }
+    /// Restores namespace order/static bits/version without replaying assignments.
+    pub fn import_namespace_v1(&mut self, id: StoreId, state: NamespaceSnapshotV1) -> Result<()> {
+        let mut names = std::collections::HashSet::new();
+        if state.format_version != 1
+            || !self.is_live_store(id)
+            || state
+                .fields
+                .iter()
+                .any(|(name, value, _)| !names.insert(name.as_str()) || !self.is_live_value(*value))
+        {
+            return Err(ValueError::new("invalid_namespace_snapshot"));
+        }
+        let mut store = Namespace {
+            version: state.version,
+            ..Default::default()
+        };
+        for (name, value, is_static) in state.fields {
+            let symbol = self.symbol(&name);
+            store.index.insert(symbol, store.fields.len());
+            store.fields.push(Binding {
+                name,
+                symbol,
+                value,
+                is_static,
+            });
+        }
+        self.stores[id.0 as usize] = Some(store);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Object {
+    Text(Vec<u16>),
+    List(Vec<Value>),
+    Tuple(Vec<Value>),
+    Sequence(Vec<Value>),
+    Range(ScriptRange),
+    Dict(Table),
+    Set(Table),
+    Bag {
+        name: String,
+        fields: StoreId,
+        hidden: Option<StoreId>,
+    },
+    Function(Function),
+    Module(Module),
+    Drone(DroneHandle),
+}
+
+/// Resource identity is session-local; ground variants retain wrapper identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResourceHashKey {
+    pub category: u8,
+    pub index: u32,
+    pub variant: u32,
+}
+impl ResourceHashKey {
+    pub fn of(value: Value) -> Option<Self> {
+        match value {
+            Value::Resource { category, index } => Some(Self {
+                category,
+                index,
+                variant: 0,
+            }),
+            Value::Ground { index, variant, .. } => Some(Self {
+                category: 2,
+                index,
+                variant,
+            }),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct ResourceHashes {
+    pub script: i32,
+    pub clr: i32,
+}
+
+#[cfg(test)]
+mod native_hash_tests {
+    use super::*;
+    #[test]
+    fn exact_table_hydration_keeps_collisions_capacity_and_free_stack() {
+        let mut heap = Heap::new();
+        let dict = heap.dict_with_capacity(17);
+        let keys: Vec<_> = (0..4)
+            .map(|index| Value::Resource { category: 1, index })
+            .collect();
+        for key in &keys {
+            heap.set_resource_hashes(
+                ResourceHashKey::of(*key).unwrap(),
+                ResourceHashes { script: 1, clr: 1 },
+            )
+            .unwrap();
+            heap.dict_insert(dict, *key, Value::Number(7.0)).unwrap();
+        }
+        heap.table_remove(dict, keys[1]).unwrap();
+        heap.table_remove(dict, keys[2]).unwrap();
+        let snapshot = heap.table_snapshot_v1(dict).unwrap();
+        assert_eq!(snapshot.free, [1, 2]);
+        assert_eq!(snapshot.buckets.len(), 17);
+        let copy = heap.dict();
+        heap.import_table_v1(copy, snapshot.clone()).unwrap();
+        heap.dict_insert(dict, keys[1], Value::Number(9.0)).unwrap();
+        heap.dict_insert(copy, keys[1], Value::Number(9.0)).unwrap();
+        assert_eq!(heap.table_slot(copy, keys[1]).unwrap(), Some(2));
+        assert_eq!(
+            format!("{:?}", heap.table_snapshot_v1(dict).unwrap()),
+            format!("{:?}", heap.table_snapshot_v1(copy).unwrap())
+        );
+        let mut bad = snapshot;
+        bad.entries[0].as_mut().unwrap().next = Some(0);
+        let before = format!("{:?}", heap.table_snapshot_v1(copy).unwrap());
+        assert!(heap.import_table_v1(copy, bad).is_err());
+        assert_eq!(
+            before,
+            format!("{:?}", heap.table_snapshot_v1(copy).unwrap())
+        );
+        let set = heap.set_with_capacity(7);
+        heap.set_insert(set, Value::Null).unwrap();
+        let set_copy = heap.set();
+        heap.import_table_v1(set_copy, heap.table_snapshot_v1(set).unwrap())
+            .unwrap();
+        assert_eq!(heap.table_slot(set_copy, Value::Null).unwrap(), Some(0));
+        assert!(
+            heap.import_table_v1(copy, heap.table_snapshot_v1(set).unwrap())
+                .is_err()
+        );
+    }
+    #[test]
+    fn namespace_hydration_preserves_identity_order_static_bits_and_version() {
+        let mut heap = Heap::new();
+        let store = heap.new_store();
+        let module = heap.module(Module {
+            name: "m".into(),
+            fields: store,
+            fully_initialized: false,
+        });
+        heap.import_namespace_v1(
+            store,
+            NamespaceSnapshotV1 {
+                format_version: 1,
+                version: 39,
+                fields: vec![
+                    ("self".into(), module, true),
+                    ("last".into(), Value::None, false),
+                ],
+            },
+        )
+        .unwrap();
+        let state = heap.namespace_snapshot_v1(store).unwrap();
+        assert_eq!(state.version, 39);
+        assert_eq!(heap.store_get(store, "self"), Some((module, true)));
+        assert_eq!(heap.store(store).fields[1].name, "last");
+        let mut bad = state.clone();
+        bad.fields.push(bad.fields[0].clone());
+        assert!(heap.import_namespace_v1(store, bad).is_err());
+        assert_eq!(heap.namespace_snapshot_v1(store).unwrap().version, 39);
+    }
+    #[test]
+    fn native_resource_hashes_cover_kinds_variants_and_tuple_collisions() {
+        let mut heap = Heap::new();
+        for category in 0..6 {
+            let value = Value::Resource { category, index: 5 };
+            heap.set_resource_hashes(
+                ResourceHashKey::of(value).unwrap(),
+                ResourceHashes {
+                    script: 73,
+                    clr: -91,
+                },
+            )
+            .unwrap();
+            assert_eq!(heap.hash(value).unwrap(), 73);
+            assert_eq!(heap.clr_hash(value).unwrap(), -91);
+        }
+        let a = Value::ground(8, 1, "stone");
+        let b = Value::ground(8, 2, "stone");
+        for value in [a, b] {
+            heap.set_resource_hashes(
+                ResourceHashKey::of(value).unwrap(),
+                ResourceHashes {
+                    script: 42,
+                    clr: 19,
+                },
+            )
+            .unwrap();
+        }
+        let ta = heap.tuple(vec![a]);
+        let tb = heap.tuple(vec![b]);
+        assert_eq!(heap.hash(ta).unwrap(), heap.hash(tb).unwrap());
+        let dict = heap.dict();
+        heap.dict_insert(dict, ta, Value::Number(1.0)).unwrap();
+        heap.dict_insert(dict, tb, Value::Number(2.0)).unwrap();
+        assert_eq!(heap.size(dict).unwrap(), 1);
+        assert!(
+            heap.set_resource_hashes(
+                ResourceHashKey::of(a).unwrap(),
+                ResourceHashes { script: 9, clr: 19 }
+            )
+            .is_err()
+        );
+        assert_eq!(heap.hash(a).unwrap(), 42);
+        let other = Value::Resource {
+            category: 0,
+            index: 6,
+        };
+        assert_eq!(heap.hash(other).unwrap(), 6);
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Heap {
+    objects: Vec<Option<Object>>,
+    stores: Vec<Option<Namespace>>,
+    object_generations: Vec<u32>,
+    store_generations: Vec<u32>,
+    free_objects: Vec<ObjId>,
+    free_stores: Vec<StoreId>,
+    allocations_since_collection: usize,
+    // Keep the default heap footprint to one optional pointer.
+    #[allow(clippy::box_collection)]
+    resource_hashes: Option<Box<HashMap<ResourceHashKey, ResourceHashes>>>,
+    symbols: HashMap<String, u32, std::hash::BuildHasherDefault<names::NameHasher>>,
+}
+
+pub enum Utf16<'a> {
+    Unit([u16; 1]),
+    Slice(&'a [u16]),
+}
+impl Utf16<'_> {
+    pub fn as_slice(&self) -> &[u16] {
+        match self {
+            Self::Unit(unit) => unit,
+            Self::Slice(units) => units,
+        }
+    }
+}
+
+pub trait Collation {
+    fn compare(&self, left: &[u16], right: &[u16]) -> Result<i32>;
+}
+pub struct MissingCollation;
+impl Collation for MissingCollation {
+    fn compare(&self, _: &[u16], _: &[u16]) -> Result<i32> {
+        Err(ValueError::new("unsupported_mono_collation"))
+    }
+}
+
+pub enum IterKind {
+    Sequence,
+    Table { version: u32 },
+    Namespace { store: StoreId, version: u32 },
+    Range(RangeIter),
+}
+pub struct ValueIterator {
+    source: Value,
+    index: i32,
+    kind: IterKind,
+    pub start: i32,
+    pub end: i32,
+}
+
+impl Heap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn alloc(&mut self, object: Object) -> Value {
+        self.allocations_since_collection += 1;
+        let id = if let Some(id) = self.free_objects.pop() {
+            self.object_generations[id.0 as usize] = self.object_generations[id.0 as usize]
+                .checked_add(1)
+                .expect("object identity exhausted");
+            self.objects[id.0 as usize] = Some(object);
+            id
+        } else {
+            let id = ObjId(self.objects.len() as u32);
+            self.objects.push(Some(object));
+            self.object_generations.push(0);
+            id
+        };
+        Value::Object(id)
+    }
+    pub fn object_identity_v1(&self, id: ObjId) -> Result<u64> {
+        if self.get(Value::Object(id)).is_none() {
+            return Err(ValueError::new("invalid_object_identity"));
+        }
+        Ok((u64::from(self.object_generations[id.0 as usize]) << 32) | (u64::from(id.0) + 1))
+    }
+    pub fn store_identity_v1(&self, id: StoreId) -> Result<u64> {
+        if !self.is_live_store(id) {
+            return Err(ValueError::new("invalid_store_identity"));
+        }
+        Ok((u64::from(self.store_generations[id.0 as usize]) << 32) | (u64::from(id.0) + 1))
+    }
+    pub fn get(&self, value: Value) -> Option<&Object> {
+        value
+            .object()
+            .and_then(|id| self.objects.get(id.0 as usize))
+            .and_then(Option::as_ref)
+    }
+    pub fn get_mut(&mut self, value: Value) -> Option<&mut Object> {
+        value
+            .object()
+            .and_then(|id| self.objects.get_mut(id.0 as usize))
+            .and_then(Option::as_mut)
+    }
+    pub fn text(&mut self, units: Vec<u16>) -> Value {
+        self.alloc(Object::Text(units))
+    }
+    pub fn string(&mut self, text: &str) -> Value {
+        self.text(text.encode_utf16().collect())
+    }
+    pub fn list(&mut self, elements: Vec<Value>) -> Value {
+        self.alloc(Object::List(elements))
+    }
+    pub fn tuple(&mut self, elements: Vec<Value>) -> Value {
+        self.alloc(Object::Tuple(elements))
+    }
+    pub fn range(&mut self, start: f64, end: f64, step: f64) -> Result<Value> {
+        let range = ScriptRange::new(start, end, step)
+            .map_err(|_| ValueError::new("error_zero_step_size"))?;
+        Ok(self.alloc(Object::Range(range)))
+    }
+    pub fn count_allocation(&mut self) {
+        self.allocations_since_collection += 1;
+    }
+    pub fn new_store(&mut self) -> StoreId {
+        self.allocations_since_collection += 1;
+        if let Some(id) = self.free_stores.pop() {
+            self.store_generations[id.0 as usize] = self.store_generations[id.0 as usize]
+                .checked_add(1)
+                .expect("store identity exhausted");
+            self.stores[id.0 as usize] = Some(Namespace::default());
+            id
+        } else {
+            let id = StoreId(self.stores.len() as u32);
+            self.stores.push(Some(Namespace::default()));
+            self.store_generations.push(0);
+            id
+        }
+    }
+    pub fn store(&self, id: StoreId) -> &Namespace {
+        self.stores[id.0 as usize].as_ref().expect("live namespace")
+    }
+    /// Namespace names are interned once; lookups then hash only a number.
+    pub fn symbol(&mut self, name: &str) -> u32 {
+        if let Some(symbol) = self.symbols.get(name) {
+            return *symbol;
+        }
+        let symbol = self.symbols.len() as u32;
+        self.symbols.insert(name.to_owned(), symbol);
+        symbol
+    }
+    pub fn store_get(&self, id: StoreId, name: &str) -> Option<(Value, bool)> {
+        self.store_get_symbol(id, *self.symbols.get(name)?)
+    }
+    #[inline]
+    pub fn store_get_symbol(&self, id: StoreId, symbol: u32) -> Option<(Value, bool)> {
+        let store = self.store(id);
+        store.index.get(&symbol).map(|index| {
+            let b = &store.fields[*index];
+            (b.value, b.is_static)
+        })
+    }
+    pub fn store_set(&mut self, id: StoreId, name: String, value: Value, is_static: bool) {
+        let symbol = self.symbol(&name);
+        self.store_set_symbol(id, symbol, &name, value, is_static);
+    }
+    /// Assign an AST-owned name without allocating it on the usual update path.
+    pub fn store_set_ref(&mut self, id: StoreId, name: &str, value: Value, is_static: bool) {
+        let symbol = self.symbol(name);
+        self.store_set_symbol(id, symbol, name, value, is_static);
+    }
+    /// Field position of a symbol. Copies keep field order, so a position
+    /// learned from one namespace usually holds for its copies as well.
+    #[inline]
+    pub fn store_position(&self, id: StoreId, symbol: u32, hint: usize) -> Option<usize> {
+        let store = self.store(id);
+        if store
+            .fields
+            .get(hint)
+            .is_some_and(|binding| binding.symbol == symbol)
+        {
+            return Some(hint);
+        }
+        store.index.get(&symbol).copied()
+    }
+    #[inline]
+    pub fn store_binding(&self, id: StoreId, position: usize) -> &Binding {
+        &self.store(id).fields[position]
+    }
+    #[inline]
+    pub fn store_update(&mut self, id: StoreId, position: usize, value: Value, is_static: bool) {
+        let store = self.stores[id.0 as usize].as_mut().expect("live namespace");
+        store.version = store.version.wrapping_add(1);
+        let binding = &mut store.fields[position];
+        binding.value = value;
+        binding.is_static = is_static;
+    }
+    pub fn store_set_symbol(
+        &mut self,
+        id: StoreId,
+        symbol: u32,
+        name: &str,
+        value: Value,
+        is_static: bool,
+    ) {
+        let store = self.stores[id.0 as usize].as_mut().expect("live namespace");
+        store.version = store.version.wrapping_add(1);
+        if let Some(index) = store.index.get(&symbol).copied() {
+            store.fields[index].value = value;
+            store.fields[index].is_static = is_static;
+        } else {
+            let index = store.fields.len();
+            store.index.insert(symbol, index);
+            store.fields.push(Binding {
+                name: name.to_owned(),
+                symbol,
+                value,
+                is_static,
+            });
+        }
+    }
+    pub fn namespace_lookup_symbol(
+        &self,
+        value: Value,
+        symbol: u32,
+        name: &str,
+    ) -> Result<(Value, bool)> {
+        match self.get(value) {
+            Some(Object::Module(module)) => self
+                .store_get_symbol(module.fields, symbol)
+                .ok_or_else(|| ValueError::new("error_invalid_const")),
+            _ => self.namespace_lookup(value, name),
+        }
+    }
+    pub fn namespace_lookup(&self, value: Value, name: &str) -> Result<(Value, bool)> {
+        match self.get(value) {
+            Some(Object::Module(module)) => self
+                .store_get(module.fields, name)
+                .ok_or_else(|| ValueError::new("error_invalid_const")),
+            Some(Object::Bag { fields, hidden, .. }) => self
+                .store_get(
+                    *fields,
+                    &crate::case::lower(name, crate::case::Culture::Invariant),
+                )
+                .or_else(|| {
+                    hidden.and_then(|store| {
+                        self.store_get(
+                            store,
+                            &crate::case::lower(name, crate::case::Culture::Invariant),
+                        )
+                    })
+                })
+                .map(|(value, _)| (value, true))
+                .ok_or_else(|| ValueError::new("error_invalid_const")),
+            _ => Err(ValueError::new("error_invalid_const2")),
+        }
+    }
+    pub fn namespace_set(&mut self, value: Value, name: String, new_value: Value) -> Result<()> {
+        let Some(Object::Module(module)) = self.get(value) else {
+            return Err(ValueError::new("error_attribute_on_non_module"));
+        };
+        self.store_set(module.fields, name, new_value, false);
+        Ok(())
+    }
+    fn text_units(&self, value: Value) -> Option<Vec<u16>> {
+        self.string_view(value).map(|view| view.as_slice().to_vec())
+    }
+    pub fn string_view(&self, value: Value) -> Option<Utf16<'_>> {
+        match value {
+            Value::Char(unit) => Some(Utf16::Unit([unit])),
+            _ => match self.get(value) {
+                Some(Object::Text(units)) => Some(Utf16::Slice(units)),
+                _ => None,
+            },
+        }
+    }
+    pub fn string_units(&self, value: Value) -> Option<Vec<u16>> {
+        self.text_units(value)
+    }
+    pub fn type_name(&self, value: Value) -> &'static str {
+        match value {
+            Value::Null => "null",
+            Value::None => "PyNone",
+            Value::Number(_) => "PyNumber",
+            Value::Bool(_) => "PyBool",
+            Value::Char(_) => "PyString",
+            Value::Direction(_) => "PyGridDirection",
+            Value::Ground { .. } => "GroundSO",
+            Value::Resource { category, .. } => match category {
+                0 => "ItemSO",
+                1 => "EntitySO",
+                2 => "GroundSO",
+                3 => "UnlockSO",
+                4 => "LeaderboardSO",
+                5 => "HatSO",
+                _ => "UnknownResource",
+            },
+            Value::Unassigned => "PyUnassigned",
+            Value::Object(_) => match self.get(value).expect("live value") {
+                Object::Text(_) => "PyString",
+                Object::List(_) => "PyList",
+                Object::Tuple(_) => "PyTuple",
+                Object::Sequence(_) => "InternalPySequence",
+                Object::Range(_) => "PyRange",
+                Object::Dict(_) => "PyDict",
+                Object::Set(_) => "PySet",
+                Object::Bag { .. } => "PyConstBag",
+                Object::Function(_) => "PyFunction",
+                Object::Module(_) => "PyModule",
+                Object::Drone(_) => "PyDroneHandle",
+            },
+        }
+    }
+    pub fn is_string(&self, value: Value) -> bool {
+        matches!(value, Value::Char(_)) || matches!(self.get(value), Some(Object::Text(_)))
+    }
+    pub fn is_sequence(&self, value: Value) -> bool {
+        matches!(value, Value::Char(_))
+            || matches!(
+                self.get(value),
+                Some(
+                    Object::Text(_)
+                        | Object::List(_)
+                        | Object::Tuple(_)
+                        | Object::Sequence(_)
+                        | Object::Range(_)
+                )
+            )
+    }
+    pub fn sequence_count(&self, value: Value) -> Result<i32> {
+        Ok(match value {
+            Value::Char(_) => 1,
+            _ => match self.get(value) {
+                Some(Object::Text(x)) => x.len() as i32,
+                Some(Object::List(x) | Object::Tuple(x) | Object::Sequence(x)) => x.len() as i32,
+                Some(Object::Range(x)) => x.count(),
+                _ => return Err(ValueError::new("error_index_on_non_indexable")),
+            },
+        })
+    }
+    pub fn sequence_at(&self, value: Value, index: i32) -> Result<Value> {
+        if index < 0 || index >= self.sequence_count(value)? {
+            return Err(ValueError::new("IndexOutOfRangeException"));
+        }
+        Ok(match value {
+            Value::Char(unit) => Value::Char(unit),
+            _ => match self.get(value) {
+                Some(Object::Text(x)) => Value::Char(x[index as usize]),
+                Some(Object::List(x) | Object::Tuple(x) | Object::Sequence(x)) => x[index as usize],
+                Some(Object::Range(x)) => Value::Number(
+                    x.index(index)
+                        .map_err(|_| ValueError::new("IndexOutOfRangeException"))?,
+                ),
+                _ => unreachable!(),
+            },
+        })
+    }
+    pub fn count(&self, value: Value) -> Result<i32> {
+        if self.is_sequence(value) {
+            self.sequence_count(value)
+        } else {
+            match self.get(value) {
+                Some(Object::Dict(t) | Object::Set(t)) => Ok(t.count as i32),
+                _ => Err(ValueError::new("error_wrong_args")),
+            }
+        }
+    }
+    pub fn truth(&self, value: Value) -> Result<bool> {
+        self.truth_with(value, false)
+    }
+    pub fn truth_with(&self, value: Value, error_forgot_call: bool) -> Result<bool> {
+        if matches!(value, Value::None) {
+            return Ok(false);
+        }
+        if let Some(number) = value.number() {
+            return Ok(number != 0.0);
+        }
+        if matches!(self.get(value), Some(Object::Function(_))) && error_forgot_call {
+            return Err(ValueError::new("error_function_as_condition"));
+        }
+        match self.iterator(value) {
+            Ok(mut iterator) => Ok(self.next(&mut iterator)?.is_some()),
+            Err(_) => Ok(true),
+        }
+    }
+    fn charge_comparison(steps: &mut i32) -> Result<()> {
+        if *steps > 1000 {
+            return Err(ValueError::new("error_max_comparison_depth"));
+        }
+        if *steps >= 0 {
+            *steps = steps.wrapping_add(1);
+        }
+        Ok(())
+    }
+    fn elements(&self, value: Value) -> Option<&[Value]> {
+        match self.get(value) {
+            Some(Object::List(values) | Object::Tuple(values) | Object::Sequence(values)) => {
+                Some(values)
+            }
+            _ => None,
+        }
+    }
+    fn sequence_equals(&self, left: Value, right: Value, steps: &mut i32) -> Result<bool> {
+        if let (Some(left), Some(right)) = (self.elements(left), self.elements(right)) {
+            if left.len() != right.len() {
+                return Ok(false);
+            }
+            for (left, right) in left.iter().zip(right) {
+                if !self.py_equals(*left, *right, steps)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let count = self.sequence_count(left)?;
+        if count != self.sequence_count(right)? {
+            return Ok(false);
+        }
+        for index in 0..count {
+            if !self.py_equals(
+                self.sequence_at(left, index)?,
+                self.sequence_at(right, index)?,
+                steps,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    pub fn py_equals(&self, left: Value, right: Value, steps: &mut i32) -> Result<bool> {
+        if matches!(left, Value::Null) {
+            return Err(ValueError::new("NullReferenceException"));
+        }
+        Self::charge_comparison(steps)?;
+        if let Some(left) = left.number() {
+            return Ok(right.number().is_some_and(|right| left == right));
+        }
+        if self.is_string(left) {
+            if self.is_string(right) {
+                return Ok(self.string_view(left).unwrap().as_slice()
+                    == self.string_view(right).unwrap().as_slice());
+            }
+            return if self.is_sequence(right) {
+                self.sequence_equals(left, right, steps)
+            } else {
+                Ok(false)
+            };
+        }
+        Ok(match left {
+            Value::None => matches!(right, Value::None),
+            Value::Unassigned => false,
+            Value::Direction(a) => matches!(right,Value::Direction(b) if a==b),
+            Value::Resource {
+                category: a,
+                index: b,
+            } => right.resource().is_some_and(|(c, d)| a == c && b == d),
+            Value::Ground { index, .. } => right.resource() == Some((2, index)),
+            Value::Object(id) => match self.get(left).unwrap() {
+                Object::List(_) | Object::Sequence(_) => {
+                    return if self.is_sequence(right) {
+                        self.sequence_equals(left, right, steps)
+                    } else {
+                        Ok(false)
+                    };
+                }
+                Object::Tuple(_) => {
+                    return if matches!(self.get(right), Some(Object::Tuple(_))) {
+                        self.sequence_equals(left, right, steps)
+                    } else {
+                        Ok(false)
+                    };
+                }
+                Object::Range(a) => {
+                    if let Some(Object::Range(b)) = self.get(right) {
+                        let count = a.count();
+                        if count != b.count() {
+                            false
+                        } else if count == 0 {
+                            true
+                        } else {
+                            a.index(0)
+                                .map_err(|_| ValueError::new("IndexOutOfRangeException"))?
+                                == b.index(0)
+                                    .map_err(|_| ValueError::new("IndexOutOfRangeException"))?
+                                && a.index(count - 1)
+                                    .map_err(|_| ValueError::new("IndexOutOfRangeException"))?
+                                    == b.index(count - 1)
+                                        .map_err(|_| ValueError::new("IndexOutOfRangeException"))?
+                        }
+                    } else if self.is_sequence(right) {
+                        return self.sequence_equals(left, right, steps);
+                    } else {
+                        false
+                    }
+                }
+                Object::Dict(a) => {
+                    let Some(Object::Dict(b)) = self.get(right) else {
+                        return Ok(false);
+                    };
+                    if a.count != b.count {
+                        return Ok(false);
+                    }
+                    for entry in a.entries.iter().flatten() {
+                        let Some(other) = self.table_slot(right, entry.key)? else {
+                            return Ok(false);
+                        };
+                        let own = self
+                            .table_slot(left, entry.key)?
+                            .ok_or_else(|| ValueError::new("KeyNotFoundException"))?;
+                        if !self.py_equals(
+                            a.entries[own].as_ref().unwrap().value,
+                            b.entries[other].as_ref().unwrap().value,
+                            steps,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                    true
+                }
+                Object::Set(a) => {
+                    let Some(Object::Set(b)) = self.get(right) else {
+                        return Ok(false);
+                    };
+                    if a.count != b.count {
+                        return Ok(false);
+                    }
+                    for entry in a.entries.iter().flatten() {
+                        if self.table_slot(right, entry.key)?.is_none() {
+                            return Ok(false);
+                        }
+                    }
+                    true
+                }
+                Object::Bag { name, .. } => {
+                    matches!(self.get(right),Some(Object::Bag{name:other,..})if name==other)
+                }
+                Object::Drone(a) => {
+                    matches!(self.get(right),Some(Object::Drone(b))if a.generation==b.generation)
+                }
+                Object::Function(_) | Object::Module(_) => right == Value::Object(id),
+                Object::Text(_) => unreachable!(),
+            },
+            Value::Null | Value::Number(_) | Value::Bool(_) | Value::Char(_) => unreachable!(),
+        })
+    }
+    pub fn compare(&self, left: Value, right: Value, steps: &mut i32) -> Result<i32> {
+        self.compare_with(left, right, steps, &MissingCollation)
+    }
+    pub fn compare_with(
+        &self,
+        left: Value,
+        right: Value,
+        steps: &mut i32,
+        collation: &impl Collation,
+    ) -> Result<i32> {
+        if matches!((left, right), (Value::None, Value::None)) {
+            return Ok(0);
+        }
+        if *steps > 1000 {
+            return Err(ValueError::new("error_max_comparison_depth"));
+        }
+        *steps = steps.wrapping_add(1);
+        if matches!(left, Value::None) || matches!(right, Value::None) {
+            return Err(ValueError::new("error_bad_bin_operator"));
+        }
+        if matches!(left, Value::Null) || matches!(right, Value::Null) {
+            return Err(ValueError::new("NullReferenceException"));
+        }
+        if let (Some(a), Some(b)) = (left.number(), right.number()) {
+            return Ok(number_compare(a, b));
+        }
+        if self.is_string(left) && self.is_string(right) {
+            let a = self.string_view(left).unwrap();
+            let b = self.string_view(right).unwrap();
+            return if a.as_slice() == b.as_slice() {
+                Ok(0)
+            } else {
+                collation.compare(a.as_slice(), b.as_slice())
+            };
+        }
+        if self.is_sequence(left) && self.is_sequence(right) {
+            let a = self.sequence_count(left)?;
+            let b = self.sequence_count(right)?;
+            for index in 0..a.min(b) {
+                let x = self.sequence_at(left, index)?;
+                let y = self.sequence_at(right, index)?;
+                if !self.py_equals(x, y, steps)? {
+                    return self.compare_with(x, y, steps, collation);
+                }
+            }
+            return Ok(a.cmp(&b) as i32);
+        }
+        Err(ValueError::new("error_bad_bin_operator"))
+    }
+    /// Register before the resource enters a hashed collection. Bind every
+    /// native identity (including cached variants), and keep hashes immutable
+    /// for the session. Empty standalone heaps retain their historical hashes.
+    pub fn set_resource_hashes(
+        &mut self,
+        key: ResourceHashKey,
+        hashes: ResourceHashes,
+    ) -> Result<()> {
+        let table = self.resource_hashes.get_or_insert_with(Default::default);
+        if let Some(old) = table.get(&key)
+            && (old.script != hashes.script || old.clr != hashes.clr)
+        {
+            return Err(ValueError::new("resource_hash_already_bound"));
+        }
+        table.insert(key, hashes);
+        Ok(())
+    }
+    fn resource_hash_override(&self, value: Value) -> Option<ResourceHashes> {
+        let table = self.resource_hashes.as_ref()?;
+        table.get(&ResourceHashKey::of(value)?).copied()
+    }
+    pub fn hash(&self, value: Value) -> Result<i32> {
+        if let Some(hashes) = self.resource_hash_override(value) {
+            return Ok(hashes.script);
+        }
+        if matches!(value, Value::Null) {
+            return Err(ValueError::new("NullReferenceException"));
+        }
+        if let Some(number) = value.number() {
+            return Ok(number_hash(number));
+        }
+        if self.is_string(value) {
+            return Ok(string_hash(self.string_view(value).unwrap().as_slice()));
+        }
+        Ok(match value {
+            Value::None => 12903874,
+            Value::Unassigned => 12903875,
+            Value::Direction(x) => i32::from(x),
+            Value::Resource { category, index } => ((u32::from(category) << 24) ^ index) as i32,
+            Value::Ground { name_hash, .. } => name_hash,
+            Value::Object(id) => match self.get(value).unwrap() {
+                Object::Tuple(elements) => {
+                    let mut hash = 1430287_i32;
+                    for child in elements {
+                        self.ensure_key(*child)?;
+                        hash = hash.wrapping_mul(7302013) ^ self.clr_hash(*child)?;
+                    }
+                    hash
+                }
+                Object::Range(range) => {
+                    let count = range.count();
+                    let mut hash = 1430287_i32.wrapping_mul(7302013) ^ count;
+                    if count > 0 {
+                        hash = hash.wrapping_mul(7302013) ^ number_hash(range.index(0).unwrap());
+                        hash = hash.wrapping_mul(7302013)
+                            ^ number_hash(range.index(count - 1).unwrap());
+                    }
+                    hash
+                }
+                Object::Bag { name, .. } => string_hash(&name.encode_utf16().collect::<Vec<_>>()),
+                Object::Drone(drone) => drone.generation,
+                _ => id.0 as i32,
+            },
+            Value::Null | Value::Number(_) | Value::Bool(_) | Value::Char(_) => unreachable!(),
+        })
+    }
+    /// PyTuple calls each element's CLR GetHashCode, rather than PyGetHashCode.
+    /// Pinned Unity Object uses a process-specific managed identity hash. A
+    /// stable disjoint wrapper namespace preserves reuse and distinct variants;
+    /// rare native identity-hash collisions remain an environment boundary.
+    pub fn clr_hash(&self, value: Value) -> Result<i32> {
+        if let Some(hashes) = self.resource_hash_override(value) {
+            return Ok(hashes.clr);
+        }
+        if let Value::Ground { index, variant, .. } = value {
+            Ok(0x2000_0000_i32
+                .wrapping_add((index as i32).wrapping_mul(0x20000))
+                .wrapping_add(variant as i32))
+        } else {
+            self.hash(value)
+        }
+    }
+    pub fn ensure_key(&self, value: Value) -> Result<()> {
+        if matches!(
+            self.get(value),
+            Some(Object::List(_) | Object::Dict(_) | Object::Set(_) | Object::Module(_))
+        ) {
+            Err(ValueError::new("error_bad_key"))
+        } else {
+            Ok(())
+        }
+    }
+    pub fn size(&self, value: Value) -> Result<i32> {
+        if matches!(value, Value::Null) {
+            return Err(ValueError::new("NullReferenceException"));
+        }
+        let mut total = 0_i32;
+        match self.get(value) {
+            Some(Object::Text(units)) => return Ok(1.max(units.len() as i32 / 8)),
+            Some(Object::List(values) | Object::Tuple(values)) => {
+                for value in values {
+                    total = total
+                        .checked_add(self.size(*value)?)
+                        .ok_or_else(|| ValueError::new("OverflowException"))?;
+                }
+            }
+            Some(Object::Dict(table) | Object::Set(table)) => {
+                for entry in table.entries.iter().flatten() {
+                    total = total
+                        .checked_add(self.size(entry.key)?)
+                        .ok_or_else(|| ValueError::new("OverflowException"))?;
+                }
+            }
+            Some(Object::Module(module)) => {
+                return Ok(self.store(module.fields).fields.len() as i32);
+            }
+            Some(Object::Sequence(_)) => return Err(ValueError::new("NotImplementedException")),
+            _ => return Ok(1),
+        };
+        Ok(total)
+    }
+}
+
+pub fn string_hash(units: &[u16]) -> i32 {
+    string_hash_units(units.iter().copied())
+}
+fn string_hash_units(units: impl IntoIterator<Item = u16>) -> i32 {
+    let (mut first, mut second) = (5381_i32, 5381_i32);
+    let mut units = units.into_iter().take_while(|unit| *unit != 0);
+    while let Some(unit) = units.next() {
+        first = first.wrapping_mul(33) ^ i32::from(unit);
+        let Some(unit) = units.next() else { break };
+        second = second.wrapping_mul(33) ^ i32::from(unit);
+    }
+    first.wrapping_add(second.wrapping_mul(1566083941))
+}

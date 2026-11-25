@@ -1,0 +1,413 @@
+//! Tracing happens only between scheduler steps, when every interpreter value
+//! resides in a continuation, namespace, cache, or explicit scheduler root.
+use super::*;
+use value::{CloneMap, Collection, ScopeCloner, ScopeRoots};
+
+pub(super) fn allocate_scope(
+    scopes: &mut Vec<Scope>,
+    free: &mut Vec<u32>,
+    mut scope: Scope,
+) -> u32 {
+    if let Some(id) = free.pop() {
+        scope.generation = scopes[id as usize]
+            .generation
+            .checked_add(1)
+            .expect("scope identity exhausted");
+        scopes[id as usize] = scope;
+        id
+    } else {
+        let id = scopes.len() as u32;
+        scopes.push(scope);
+        id
+    }
+}
+
+struct ScopeGraph<'a> {
+    scopes: &'a [Scope],
+    codes: &'a [Code],
+    marked_codes: HashSet<u32>,
+    marked_scopes: HashSet<u32>,
+}
+impl ScopeGraph<'_> {
+    fn code_values(&mut self, id: u32) -> Result<Vec<Value>> {
+        let code = self
+            .codes
+            .get(id as usize)
+            .filter(|code| code.live)
+            .ok_or_else(|| ValueError::new("error_invalid_code_handle"))?;
+        Ok(if self.marked_codes.insert(id) {
+            code.cache_values().collect()
+        } else {
+            vec![]
+        })
+    }
+}
+impl ScopeRoots for ScopeGraph<'_> {
+    fn scope_values(&mut self, mut id: u32) -> Result<Vec<Value>> {
+        let mut values = vec![];
+        loop {
+            let scope = &self.scopes[id as usize];
+            values.extend(scope.locals.iter().map(|local| local.value));
+            for location in [scope.function, scope.call_site].into_iter().flatten() {
+                values.extend(self.code_values(location.module)?);
+            }
+            if let Some(parent) = scope.parent {
+                id = parent;
+            } else {
+                return Ok(values);
+            }
+        }
+    }
+    fn implementation_values(&mut self, implementation: &Implementation) -> Result<Vec<Value>> {
+        if let Implementation::Script { module, .. } = implementation {
+            self.code_values(*module)
+        } else {
+            Ok(vec![])
+        }
+    }
+    fn scope_stores(&mut self, mut id: u32) -> Result<Vec<StoreId>> {
+        let mut stores = vec![];
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(id) {
+                return Err(ValueError::new("error_invalid_scope_cycle"));
+            }
+            let scope = self
+                .scopes
+                .get(id as usize)
+                .filter(|scope| scope.live)
+                .ok_or_else(|| ValueError::new("error_invalid_scope_handle"))?;
+            self.marked_scopes.insert(id);
+            if scope.fields != NO_STORE {
+                stores.push(scope.fields);
+            }
+            if let Some(parent) = scope.parent {
+                id = parent;
+            } else {
+                return Ok(stores);
+            }
+        }
+    }
+}
+
+struct ScopeCopies<'a> {
+    scopes: &'a mut Vec<Scope>,
+    free: &'a mut Vec<u32>,
+    codes: &'a mut Vec<Code>,
+    free_codes: &'a mut Vec<u32>,
+    code_revision: &'a mut u64,
+    code_copies: HashMap<u32, u32>,
+}
+
+fn copy_code(codes: &mut Vec<Code>, free_codes: &mut Vec<u32>, module: u32) -> u32 {
+    let mut code = codes[module as usize].empty_copy();
+    if let Some(id) = free_codes.pop() {
+        code.generation = codes[id as usize]
+            .generation
+            .checked_add(1)
+            .expect("code identity exhausted");
+        codes[id as usize] = code;
+        id
+    } else {
+        let id = codes.len() as u32;
+        codes.push(code);
+        id
+    }
+}
+
+impl ScopeCloner for ScopeCopies<'_> {
+    fn copy_implementation(
+        &mut self,
+        implementation: Implementation,
+        _: &mut CloneMap,
+    ) -> Result<Implementation> {
+        let Implementation::Script { module, node } = implementation else {
+            return Ok(implementation);
+        };
+        let target = if let Some(target) = self.code_copies.get(&module) {
+            *target
+        } else {
+            let target = copy_code(self.codes, self.free_codes, module);
+            *self.code_revision += 1;
+            self.code_copies.insert(module, target);
+            target
+        };
+        Ok(Implementation::Script {
+            module: target,
+            node,
+        })
+    }
+    fn copy_scope(&mut self, id: u32, heap: &mut Heap, copies: &mut CloneMap) -> Result<u32> {
+        if let Some(copy) = copies.scopes.get(&id) {
+            return Ok(*copy);
+        }
+        let source = self
+            .scopes
+            .get(id as usize)
+            .filter(|scope| scope.live)
+            .cloned()
+            .ok_or_else(|| ValueError::new("error_invalid_scope_handle"))?;
+        let fields = if source.fields == NO_STORE {
+            heap.count_allocation();
+            NO_STORE
+        } else {
+            heap.new_store()
+        };
+        let target = allocate_scope(
+            self.scopes,
+            self.free,
+            Scope {
+                fields,
+                locals: vec![],
+                parent: None,
+                ..source.clone()
+            },
+        );
+        copies.scopes.insert(id, target);
+        let parent = source
+            .parent
+            .map(|parent| self.copy_scope(parent, heap, copies))
+            .transpose()?;
+        self.scopes[target as usize].parent = parent;
+        // Scope.DeepCopy allocates its own vars dictionary without registering
+        // that dictionary in the native copy map. Module dictionaries do register.
+        if source.fields == NO_STORE {
+            let mut locals = Vec::with_capacity(source.locals.len());
+            for local in &source.locals {
+                locals.push(Local {
+                    value: heap.deep_copy_with(local.value, copies, self)?,
+                    is_static: local.is_static,
+                });
+            }
+            self.scopes[target as usize].locals = locals;
+        } else {
+            for binding in heap.store(source.fields).fields.clone() {
+                let value = heap.deep_copy_with(binding.value, copies, self)?;
+                heap.store_set(fields, binding.name, value, binding.is_static);
+            }
+        }
+        Ok(target)
+    }
+}
+
+fn activation_roots(
+    active: &Activation,
+    values: &mut Vec<Value>,
+    scopes: &mut Vec<u32>,
+    codes: &mut Vec<u32>,
+) {
+    values.push(active.value);
+    scopes.push(active.globals);
+    scopes.extend(active.calls.iter().copied());
+    codes.extend(active.current.map(|location| location.module));
+}
+impl Thread {
+    fn roots(&self, values: &mut Vec<Value>, scopes: &mut Vec<u32>, codes: &mut Vec<u32>) {
+        activation_roots(&self.active, values, scopes, codes);
+        values.extend(self.modules.values().copied());
+        values.extend(self.handle);
+        if let Some(request) = &self.request {
+            values.extend(request.arguments.iter().copied());
+        }
+        values.extend(self.stack.iter().copied());
+        values.extend(self.iterators.iter().map(ValueIterator::source));
+        for frame in &self.frames {
+            codes.push(frame.module);
+            if let FrameKind::Import(state) = &frame.kind {
+                activation_roots(&state.0, values, scopes, codes);
+                values.push(state.1);
+            }
+        }
+    }
+}
+
+impl Vm {
+    pub(super) fn clone_code_instance(&mut self, module: u32) -> u32 {
+        let id = copy_code(&mut self.codes, &mut self.free_codes, module);
+        self.code_revision += 1;
+        id
+    }
+    /// Copy a group of drone roots with one map, retaining aliases and cycles
+    /// across argument, closure and module boundaries.
+    pub fn copy_values(&mut self, values: &[Value]) -> Result<Vec<Value>> {
+        let mut copies = CloneMap::default();
+        let mut scopes = ScopeCopies {
+            scopes: &mut self.scopes,
+            free: &mut self.free_scopes,
+            codes: &mut self.codes,
+            free_codes: &mut self.free_codes,
+            code_revision: &mut self.code_revision,
+            code_copies: HashMap::new(),
+        };
+        values
+            .iter()
+            .map(|value| self.heap.deep_copy_with(*value, &mut copies, &mut scopes))
+            .collect()
+    }
+    pub fn collect<'a>(
+        &mut self,
+        threads: impl IntoIterator<Item = &'a Thread>,
+        extra: &[Value],
+    ) -> Result<Collection> {
+        let mut values = extra.to_vec();
+        values.extend(self.builtins.iter().copied());
+        for code in &self.codes {
+            values.extend(
+                code.literals
+                    .iter()
+                    .copied()
+                    .filter(|value| *value != Value::Null),
+            );
+        }
+        let mut roots = vec![];
+        let mut codes: Vec<_> = self.loaded.values().copied().collect();
+        for thread in threads {
+            thread.roots(&mut values, &mut roots, &mut codes);
+        }
+        let mut graph = ScopeGraph {
+            scopes: &self.scopes,
+            codes: &self.codes,
+            marked_codes: HashSet::new(),
+            marked_scopes: HashSet::new(),
+        };
+        let mut stores = vec![];
+        for scope in roots {
+            stores.extend(graph.scope_stores(scope)?);
+            values.extend(graph.scope_values(scope)?);
+        }
+        for code in codes {
+            values.extend(graph.code_values(code)?);
+        }
+        let result = self.heap.collect_with(&values, &stores, &mut graph)?;
+        let marked_codes = graph.marked_codes;
+        let marked_scopes = graph.marked_scopes;
+        let freed: HashSet<_> = result.stores_freed.iter().copied().collect();
+        for (index, scope) in self.scopes.iter_mut().enumerate() {
+            let dead = if scope.fields == NO_STORE {
+                !marked_scopes.contains(&(index as u32))
+            } else {
+                freed.contains(&scope.fields)
+            };
+            if scope.live && dead {
+                scope.live = false;
+                self.free_scopes.push(index as u32);
+            }
+        }
+        for (index, code) in self.codes.iter_mut().enumerate() {
+            if code.live && !marked_codes.contains(&(index as u32)) {
+                code.live = false;
+                code.cache.clear();
+                code.literals.clear();
+                self.free_codes.push(index as u32);
+            }
+        }
+        Ok(result)
+    }
+    pub fn live_scopes(&self) -> usize {
+        self.scopes.len() - self.free_scopes.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify_vm::FixtureHost;
+    fn execute(source: &str) -> (Vm, Thread) {
+        let mut vm = Vm::new(
+            BTreeMap::from([("entry".into(), source.encode_utf16().collect())]),
+            Environment::default(),
+        );
+        let mut thread = vm.start("entry", MonoRandom::new(13), 0., 0).unwrap();
+        for _ in 0..100000 {
+            let target = thread.op_count + 199.;
+            vm.step(&mut thread, target, &mut FixtureHost).unwrap();
+            if vm.heap.allocations_since_collection() > 256 {
+                vm.collect([&thread], &[]).unwrap();
+            }
+            if thread.request.is_some() {
+                return (vm, thread);
+            }
+        }
+        panic!("test did not finish");
+    }
+    #[test]
+    fn lexical_scope_arena_stays_bounded_across_repeated_calls() {
+        let (mut vm, thread) = execute(
+            "def outer(n):\n    def inner():\n        return n\n    return inner\nfor i in range(10000):\n    f=outer(i)\n    x=f()\n",
+        );
+        vm.collect([&thread], &[]).unwrap();
+        let fields = vm.scopes[thread.active.globals as usize].fields;
+        assert_eq!(
+            vm.heap.store_get(fields, "x").unwrap().0,
+            Value::Number(9999.)
+        );
+        assert!(vm.live_scopes() < 16, "{} live scopes", vm.live_scopes());
+        assert!(
+            vm.scopes.len() < 256,
+            "{} scope arena slots",
+            vm.scopes.len()
+        );
+    }
+    #[test]
+    fn copied_closure_and_arguments_share_one_copy_map_and_release_code() {
+        let (mut vm, thread) = execute("g=[[]]\ndef f():\n    return g\n");
+        let fields = vm.scopes[thread.active.globals as usize].fields;
+        let function = vm.heap.store_get(fields, "f").unwrap().0;
+        let original = vm.heap.store_get(fields, "g").unwrap().0;
+        let copied = vm.copy_values(&[function, original]).unwrap();
+        let Some(Object::Function(function)) = vm.heap.get(copied[0]) else {
+            panic!()
+        };
+        let cloned_fields = vm.scopes[function.lexical_scope.unwrap() as usize].fields;
+        assert_eq!(vm.heap.store_get(cloned_fields, "g").unwrap().0, copied[1]);
+        assert_ne!(original, copied[1]);
+        vm.collect([&thread], &copied).unwrap();
+        let Some(Object::Function(function)) = vm.heap.get(copied[0]) else {
+            panic!()
+        };
+        assert!(matches!(
+            function.implementation,
+            Implementation::Script { module: 1, .. }
+        ));
+        for _ in 0..1000 {
+            let _ = vm.copy_values(&[function_value(&vm, fields)]).unwrap();
+            vm.collect([&thread], &[]).unwrap();
+        }
+        assert!(vm.codes.len() < 8, "{} code instances", vm.codes.len());
+    }
+    #[test]
+    fn recycled_code_scope_object_and_store_handles_never_alias() {
+        let (mut vm, thread) = execute("g=[1]\ndef f():\n    return g\n");
+        let fields = vm.scopes[thread.active.globals as usize].fields;
+        let function = function_value(&vm, fields);
+        let mut code_handles = HashSet::new();
+        let mut scope_handles = HashSet::new();
+        let mut object_handles = HashSet::new();
+        let mut store_handles = HashSet::new();
+        for _ in 0..1000 {
+            let revision = vm.code_revision();
+            let copy = vm.copy_values(&[function]).unwrap()[0];
+            assert!(vm.code_revision() > revision);
+            let Object::Function(f) = vm.heap.get(copy).unwrap() else {
+                panic!()
+            };
+            let Implementation::Script { module, .. } = f.implementation else {
+                panic!()
+            };
+            let scope = f.lexical_scope.unwrap();
+            let store = vm.scopes[scope as usize].fields;
+            assert!(code_handles.insert(vm.code_identity_v1(module).unwrap()));
+            assert!(scope_handles.insert(vm.scope_identity_v1(scope).unwrap()));
+            assert!(
+                object_handles.insert(vm.heap.object_identity_v1(copy.object().unwrap()).unwrap())
+            );
+            assert!(store_handles.insert(vm.heap.store_identity_v1(store).unwrap()));
+            vm.collect([&thread], &[]).unwrap();
+            assert!(vm.code_identity_v1(module).is_err());
+        }
+        assert!(vm.codes.len() < 4);
+    }
+    fn function_value(vm: &Vm, fields: StoreId) -> Value {
+        vm.heap.store_get(fields, "f").unwrap().0
+    }
+}
