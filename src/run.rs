@@ -75,7 +75,12 @@ fn position(source: &[u16], start: i32, end: i32) -> Json {
     json!({"start_utf16":start,"end_utf16":end,"line":line,"column_utf16":start-line_start+1,"source_line":String::from_utf16_lossy(&source[line_start..line_end])})
 }
 pub fn execute(assets: &Path, binding: &Path, request_path: &Path) -> Result<Json, String> {
-    execute_request(assets, binding, request_path, None)
+    let request = std::fs::read(request_path).map_err(|error| error.to_string())?;
+    execute_bytes(assets, binding, &request)
+}
+
+pub fn execute_bytes(assets: &Path, binding: &Path, request: &[u8]) -> Result<Json, String> {
+    execute_request(assets, binding, request, None)
 }
 
 pub fn batch(assets: &Path, binding: &Path, request: &Path, count: u32) -> Result<Json, String> {
@@ -86,6 +91,17 @@ pub fn batch_with_workers(
     assets: &Path,
     binding: &Path,
     request: &Path,
+    count: u32,
+    workers: usize,
+) -> Result<Json, String> {
+    let request = std::fs::read(request).map_err(|error| error.to_string())?;
+    batch_bytes(assets, binding, &request, count, workers)
+}
+
+pub fn batch_bytes(
+    assets: &Path,
+    binding: &Path,
+    request: &[u8],
     count: u32,
     workers: usize,
 ) -> Result<Json, String> {
@@ -100,7 +116,7 @@ pub fn batch_with_workers(
 fn execute_request(
     assets: &Path,
     binding: &Path,
-    request_path: &Path,
+    request_bytes: &[u8],
     batch: Option<(u32, usize)>,
 ) -> Result<Json, String> {
     let began = Instant::now();
@@ -108,9 +124,7 @@ fn execute_request(
         &std::fs::read(std::env::current_exe().map_err(|error| error.to_string())?)
             .map_err(|error| error.to_string())?,
     );
-    let request_bytes = std::fs::read(request_path).map_err(|error| error.to_string())?;
-    let request: Json =
-        serde_json::from_slice(&request_bytes).map_err(|error| error.to_string())?;
+    let request: Json = serde_json::from_slice(request_bytes).map_err(|error| error.to_string())?;
     if request["schema"] != "tfwr-rust-run-v1"
         || request["mode"] != "normal"
         || request["rng_policies"] != false
@@ -183,7 +197,7 @@ fn execute_request(
                 ));
             }
             return Ok(
-                json!({"schema":"tfwr-rust-result-v1","status":"parse_error","error":{"key":error.key,"module":entry,"location":position(source,error.start,error.end)},"simulated_ns":0,"sources_sha256":hashes,"request_sha256":digest(&request_bytes),"engine_sha256":engine_sha256,
+                json!({"schema":"tfwr-rust-result-v1","status":"parse_error","error":{"key":error.key,"module":entry,"location":position(source,error.start,error.end)},"simulated_ns":0,"sources_sha256":hashes,"request_sha256":digest(request_bytes),"engine_sha256":engine_sha256,
                 "compiler_manifest":compiler,"game_sha256":binding.game_hashes,"asset_sha256":binding.asset_sha256,"mode":"normal","rng_policies":false,"standalone":true,"native_game_validation":false,"engine_parity":"development"}),
             );
         }
@@ -250,7 +264,7 @@ fn execute_request(
     } else {
         strings(&request["workspace_order"], "workspace_order")?
     };
-    let request_sha256 = digest(&request_bytes);
+    let request_sha256 = digest(request_bytes);
     let workspace = Vm::prepare_workspace(
         &sources,
         order,

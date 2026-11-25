@@ -5,6 +5,9 @@ use std::{
     process::ExitCode,
 };
 
+mod cli;
+mod extract;
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
@@ -127,12 +130,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        _ => {
-            eprintln!(
-                "Usage: tfwr-engine run <assets.json> <binding.json> <compiled-request.json>\n       tfwr-engine run-batch <assets.json> <binding.json> <compiled-request.json> <count> [--jobs N]\n       tfwr-engine verify-runtime <assets.json> <binding.json> <fixture.json> <reference.json>\n       tfwr-engine verify[-SUBSYSTEM] <original-runtime-corpus.tsv>"
-            );
-            ExitCode::from(2)
-        }
+        _ => cli::dispatch(&args),
     }
 }
 

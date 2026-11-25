@@ -8,6 +8,8 @@ The release candidate passed 482 original-runtime fixtures covering 5,125 schedu
 
 The x86-64 Windows build ran the quick start and matched all five timed workloads against the original runtime's recorded checkpoints. The full fixture replay used x86-64 WSL. Independently launched production runs can differ because a numeric seed alone does not fix the game's entropy.
 
+The Rust extractor reproduced all 282 catalogue records in order, including exact floating-point bits. The freshly generated bundle passed the same 482-fixture replay and the direct CLI completed all 500 Hay Single seeds.
+
 ## Performance
 
 On a Ryzen 7 5800X, five alternating fresh-process runs per workload compared the previous Rust checkout and TFWR-RUST in WSL on one logical CPU. These times include startup and the initial and terminal snapshots.
@@ -39,10 +41,9 @@ The seven-worker batch took **4.75× less time** than the one-worker batch. A si
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets --all-features
-python -m unittest discover -s tools -p 'test_*.py'
 ```
 
-Use extracted assets to run the local integration tests.
+Use `tfwr-engine extract --assets-dir .tfwr` to prepare the local integration tests.
 
 ```sh
 TFWR_LIVE_ASSETS="$PWD/.tfwr" cargo test --locked --all-features --lib runtime::phases::tests -- --ignored
