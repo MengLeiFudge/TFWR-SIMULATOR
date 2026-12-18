@@ -224,13 +224,22 @@ impl Options {
         )
     }
 
+    fn entropy(&self) -> run::EntropyMode {
+        if self.repeatable {
+            run::EntropyMode::Repeatable
+        } else {
+            run::EntropyMode::Native
+        }
+    }
+
     fn execute(self) -> Result<ExitCode, String> {
         let request = serde_json::to_vec(&self.request()?).map_err(|error| error.to_string())?;
         let bundle = self.assets.open()?;
         if let Some(count) = self.count {
             return self.execute_batch(&bundle, &request, count);
         }
-        let report = run::execute_bytes(&bundle.data, &bundle.binding, &request)?;
+        let report =
+            run::execute_bytes(&bundle.data, &bundle.binding, &request, self.entropy())?;
         let completed = report["status"] == "finished"
             && (self.leaderboard.is_none() || report["goal_met"] == true);
         let code = if completed {
@@ -267,11 +276,7 @@ impl Options {
         let first = prepared.seed();
         let last = run::last_seed(first, count)?;
         let workers = run::worker_count(self.jobs.unwrap_or(usize::MAX), count);
-        let entropy = if self.repeatable {
-            run::EntropyMode::Repeatable
-        } else {
-            run::EntropyMode::Native
-        };
+        let entropy = self.entropy();
         let rows: Mutex<Vec<Option<Value>>> = Mutex::new(vec![None; count as usize]);
         let done = AtomicU32::new(0);
         let failed = AtomicU32::new(0);

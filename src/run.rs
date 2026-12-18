@@ -2,7 +2,7 @@
 //!
 //! A request is validated and parsed once into a [`Prepared`] run. Each seed then
 //! starts a fresh world and VM, so seeds are independent and can run on any number
-//! of worker threads.
+//! of worker threads. Each worker reuses the code its earlier seeds compiled.
 use crate::{
     assets::{Catalogue, SourceBinding},
     board::{Goal, RESET_UNLOCKS, RunConfig},
@@ -12,7 +12,7 @@ use crate::{
     runtime::{Execution, Progress},
     stock::Stock,
     streams::{Entropy, StreamFactory},
-    vm::Vm,
+    vm::{CodeCache, Vm},
 };
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
@@ -146,18 +146,28 @@ pub fn load_bundle(assets: &Path, binding: &Path) -> Result<Arc<Catalogue>, Stri
 
 pub fn execute(assets: &Path, binding: &Path, request_path: &Path) -> Result<Json, String> {
     let request = std::fs::read(request_path).map_err(|error| error.to_string())?;
-    execute_bytes(assets, binding, &request)
+    execute_bytes(assets, binding, &request, EntropyMode::Native)
 }
 
 /// Runs one seed. A parse error in the entry module is reported as a result.
-pub fn execute_bytes(assets: &Path, binding: &Path, request: &[u8]) -> Result<Json, String> {
+pub fn execute_bytes(
+    assets: &Path,
+    binding: &Path,
+    request: &[u8],
+    entropy: EntropyMode,
+) -> Result<Json, String> {
     let began = Instant::now();
     let catalogue = load_bundle(assets, binding)?;
     let prepared = match Prepared::prepare(catalogue, request)? {
         Preparation::Ready(prepared) => prepared,
         Preparation::ParseError(report) => return Ok(report),
     };
-    let mut result = prepared.run_seed_since(prepared.seed, EntropyMode::Native, began)?;
+    let mut result = prepared.run_seed_since(
+        prepared.seed,
+        entropy,
+        began,
+        &mut CodeCache::default(),
+    )?;
     prepared.attach_provenance(&mut result)?;
     Ok(result)
 }
@@ -297,23 +307,32 @@ pub fn run_seeds(
     stop: &AtomicBool,
     sink: impl Fn(i32, Result<Json, String>) + Sync,
 ) {
-    schedule(first, count, workers, stop, |seed| {
-        sink(seed, prepared.run_seed(seed, entropy))
+    schedule(first, count, workers, stop, CodeCache::default, |cache, seed| {
+        sink(seed, prepared.run_seed_cached(seed, entropy, cache))
     });
 }
 
 /// Calls `job` once per seed in `first..first + count`, handing the next
 /// unstarted seed to whichever worker is free, until done or `stop` is set.
-fn schedule(first: i32, count: u32, workers: usize, stop: &AtomicBool, job: impl Fn(i32) + Sync) {
+/// Each worker passes its own `state` to every job it runs.
+fn schedule<State>(
+    first: i32,
+    count: u32,
+    workers: usize,
+    stop: &AtomicBool,
+    state: impl Fn() -> State + Sync,
+    job: impl Fn(&mut State, i32) + Sync,
+) {
     let next = AtomicU64::new(0);
     let count = u64::from(count);
     let work = || {
+        let mut state = state();
         while !stop.load(Ordering::Relaxed) {
             let index = next.fetch_add(1, Ordering::Relaxed);
             if index >= count {
                 break;
             }
-            job((i64::from(first) + index as i64) as i32);
+            job(&mut state, (i64::from(first) + index as i64) as i32);
         }
     };
     if workers <= 1 {
@@ -540,7 +559,18 @@ impl Prepared {
     }
 
     pub fn run_seed(&self, seed: i32, entropy: EntropyMode) -> Result<Json, String> {
-        self.run_seed_since(seed, entropy, Instant::now())
+        self.run_seed_cached(seed, entropy, &mut CodeCache::default())
+    }
+
+    /// Runs a seed, reusing code that earlier runs with `cache` parsed and
+    /// compiled. Results are identical to a run with a fresh cache.
+    pub fn run_seed_cached(
+        &self,
+        seed: i32,
+        entropy: EntropyMode,
+        cache: &mut CodeCache,
+    ) -> Result<Json, String> {
+        self.run_seed_since(seed, entropy, Instant::now(), cache)
     }
 
     /// Adds source, request, engine and game hashes to a report.
@@ -562,6 +592,7 @@ impl Prepared {
         seed: i32,
         entropy: EntropyMode,
         started: Instant,
+        cache: &mut CodeCache,
     ) -> Result<Json, String> {
         let mut factory = StreamFactory::new(entropy.entropy(seed));
         let world = self
@@ -576,6 +607,7 @@ impl Prepared {
             .map_err(|error| error.to_string())?;
         let mut vm =
             Vm::with_shared_environment(Arc::clone(&self.sources), Arc::clone(&self.environment));
+        vm.adopt_cache(std::mem::take(cache));
         vm.use_prepared_workspace(Arc::clone(&self.workspace));
         vm.insert_shared_program(&self.entry, Arc::clone(&self.program));
         let mut execution = Execution::new(world, vm, &self.entry)?;
@@ -625,7 +657,7 @@ impl Prepared {
             })
             .collect();
         let goal = &self.config.goal;
-        Ok(json!({
+        let row = json!({
             "schema": "tfwr-rust-result-v1",
             "status": status,
             "error": failure(&execution),
@@ -655,7 +687,9 @@ impl Prepared {
                 "execution_wall_seconds": execution_wall,
             },
             "final_drones": execution.world.drones.iter().flatten().count(),
-        }))
+        });
+        *cache = execution.vm.take_cache();
+        Ok(row)
     }
 }
 
@@ -711,7 +745,7 @@ mod tests {
         let start = i32::MAX - 9;
         for workers in [1, 4] {
             let seen = Mutex::new(vec![]);
-            schedule(start, 10, workers, &AtomicBool::new(false), |seed| {
+            schedule(start, 10, workers, &AtomicBool::new(false), || (), |_, seed| {
                 seen.lock().unwrap().push(seed)
             });
             let mut seen = seen.into_inner().unwrap();
@@ -726,7 +760,7 @@ mod tests {
     fn schedule_stops_starting_seeds_after_stop() {
         let stop = AtomicBool::new(false);
         let seen = Mutex::new(vec![]);
-        schedule(1, 100, 1, &stop, |seed| {
+        schedule(1, 100, 1, &stop, || (), |_, seed| {
             seen.lock().unwrap().push(seed);
             if seed == 3 {
                 stop.store(true, Ordering::Relaxed);

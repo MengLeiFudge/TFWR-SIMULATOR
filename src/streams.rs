@@ -34,9 +34,13 @@ pub enum EntropyKind {
 // The provider already lives in one Arc/Mutex allocation. Keeping the small
 // seeded state inline avoids a second allocation and pointer chase per refill.
 #[allow(clippy::large_enum_variant)]
+/// OS entropy is read in blocks this large: the bytes are independent and
+/// uniform either way, and one system call per block replaces one per refill.
+const NATIVE_POOL_BYTES: usize = 4096;
+
 enum EntropyState {
-    NativeOs,
-    Seeded(MonoRandom),
+    NativeOs { pool: Vec<u8>, position: usize },
+    Seeded(Box<MonoRandom>),
     Replay { bytes: Vec<u8>, position: usize },
 }
 struct EntropyInner {
@@ -68,12 +72,18 @@ impl Entropy {
         }
     }
     pub fn native() -> Self {
-        Self::new(EntropyKind::NativeOs, EntropyState::NativeOs)
+        Self::new(
+            EntropyKind::NativeOs,
+            EntropyState::NativeOs {
+                pool: vec![],
+                position: 0,
+            },
+        )
     }
     pub fn seeded(seed: i32) -> Self {
         Self::new(
             EntropyKind::SeededSurrogate { seed },
-            EntropyState::Seeded(MonoRandom::new(seed)),
+            EntropyState::Seeded(Box::new(MonoRandom::new(seed))),
         )
     }
     pub fn replay(bytes: Vec<u8>) -> Self {
@@ -92,8 +102,21 @@ impl Entropy {
     pub fn fill(&self, output: &mut [u8]) -> Result<()> {
         let mut inner = self.inner.lock().map_err(|_| StreamError::Poisoned)?;
         match &mut inner.state {
-            EntropyState::NativeOs => {
-                getrandom::fill(output).map_err(|error| StreamError::Entropy(error.to_string()))?
+            EntropyState::NativeOs { pool, position } => {
+                let mut output = &mut output[..];
+                while !output.is_empty() {
+                    if *position == pool.len() {
+                        pool.resize(NATIVE_POOL_BYTES, 0);
+                        getrandom::fill(pool)
+                            .map_err(|error| StreamError::Entropy(error.to_string()))?;
+                        *position = 0;
+                    }
+                    let take = output.len().min(pool.len() - *position);
+                    let (head, rest) = output.split_at_mut(take);
+                    head.copy_from_slice(&pool[*position..*position + take]);
+                    *position += take;
+                    output = rest;
+                }
             }
             EntropyState::Seeded(random) => random.fill_bytes(output),
             EntropyState::Replay { bytes, position } => {

@@ -288,11 +288,8 @@ impl Code {
         name: String,
         program: Arc<Program>,
         origin: u32,
-        heap: &mut Heap,
-        observed: bool,
-        defer_functions: bool,
+        compiled: Rc<compile::Compiled>,
     ) -> Self {
-        let compiled = Rc::new(compile::compile(&program, heap, observed, defer_functions));
         Self {
             name,
             seen: vec![0; program.nodes.len()],
@@ -359,6 +356,30 @@ impl Code {
     }
 }
 
+/// Parsed and compiled code that later runs on the same thread reuse.
+///
+/// Compiled code names namespace fields by interned symbol, so the heap's
+/// interner travels with it. Symbol numbers are internal keys only, so a run
+/// that inherits an interner behaves exactly like one that starts fresh.
+/// Parsing and compiling depend only on the source, the parser environment
+/// and the compile flags, which the cache keys on.
+#[derive(Default)]
+pub struct CodeCache {
+    retain: bool,
+    symbols: value::Symbols,
+    sources: Option<Arc<BTreeMap<String, Vec<u16>>>>,
+    environment: Option<Arc<Environment>>,
+    programs: HashMap<String, Result<Arc<Program>>>,
+    compiled: Vec<CachedCompile>,
+}
+
+struct CachedCompile {
+    program: Arc<Program>,
+    observed: bool,
+    deferred: bool,
+    compiled: Rc<compile::Compiled>,
+}
+
 pub struct Vm {
     pub heap: Heap,
     pub scopes: Vec<Scope>,
@@ -384,6 +405,7 @@ pub struct Vm {
     /// Build local/scope layouts up front and compile function bodies on first
     /// use. Set before loading any code. Defaults to eager compilation.
     pub defer_functions: bool,
+    cache: CodeCache,
 }
 
 struct LeaderboardCode {
@@ -585,7 +607,57 @@ impl Vm {
             proven_builtins: 0,
             observe_nodes: false,
             defer_functions: false,
+            cache: CodeCache::default(),
         }
+    }
+    /// Reuses code an earlier run on this thread parsed and compiled. Call
+    /// before loading any code; `take_cache` hands it on afterwards.
+    pub fn adopt_cache(&mut self, mut cache: CodeCache) {
+        let same_sources = cache
+            .sources
+            .as_ref()
+            .is_some_and(|sources| Arc::ptr_eq(sources, &self.sources))
+            && cache
+                .environment
+                .as_ref()
+                .is_some_and(|environment| Arc::ptr_eq(environment, &self.environment));
+        if !same_sources {
+            cache.programs.clear();
+        }
+        if !self.heap.adopt_symbols(std::mem::take(&mut cache.symbols)) {
+            cache.compiled.clear();
+        }
+        cache.sources = Some(Arc::clone(&self.sources));
+        cache.environment = Some(Arc::clone(&self.environment));
+        cache.retain = true;
+        self.cache = cache;
+    }
+    /// Ends this VM's use of the cache, including its interner. Call only
+    /// once the run's results have been read.
+    pub fn take_cache(&mut self) -> CodeCache {
+        let mut cache = std::mem::take(&mut self.cache);
+        cache.symbols = self.heap.take_symbols();
+        cache
+    }
+    fn compiled(&mut self, program: &Arc<Program>) -> Rc<compile::Compiled> {
+        let (observed, deferred) = (self.observe_nodes, self.defer_functions);
+        if let Some(entry) = self.cache.compiled.iter().find(|entry| {
+            Arc::ptr_eq(&entry.program, program)
+                && entry.observed == observed
+                && entry.deferred == deferred
+        }) {
+            return Rc::clone(&entry.compiled);
+        }
+        let compiled = Rc::new(compile::compile(program, &mut self.heap, observed, deferred));
+        if self.cache.retain {
+            self.cache.compiled.push(CachedCompile {
+                program: Arc::clone(program),
+                observed,
+                deferred,
+                compiled: Rc::clone(&compiled),
+            });
+        }
+        compiled
     }
     pub(crate) fn set_leaderboard_node_limit(&mut self, limit: Option<usize>) {
         self.leaderboard_code = limit.map(|remaining| LeaderboardCode {
@@ -626,17 +698,26 @@ impl Vm {
             .sources
             .get(name)
             .ok_or_else(|| ValueError::new("error_module_not_found"))?;
-        let program = parse::parse(source, &self.environment)
-            .and_then(|program| {
-                parse::validate(&program)?;
-                Ok(program)
-            })
-            .map_err(|error| ValueError {
-                key: "error_syntax_error_in_import",
-                start: error.start,
-                end: error.end,
-            })?;
-        Ok(self.insert_program(name, program))
+        let program = match self.cache.programs.get(name) {
+            Some(program) => program.clone(),
+            None => {
+                let program = parse::parse(source, &self.environment)
+                    .and_then(|program| {
+                        parse::validate(&program)?;
+                        Ok(Arc::new(program))
+                    })
+                    .map_err(|error| ValueError {
+                        key: "error_syntax_error_in_import",
+                        start: error.start,
+                        end: error.end,
+                    });
+                if self.cache.retain {
+                    self.cache.programs.insert(name.into(), program.clone());
+                }
+                program
+            }
+        }?;
+        Ok(self.insert_shared_program(name, program))
     }
     pub fn configure_workspace(
         &mut self,
@@ -676,14 +757,8 @@ impl Vm {
     }
     pub fn insert_shared_program(&mut self, name: &str, program: Arc<Program>) -> u32 {
         let id = self.codes.len() as u32;
-        self.codes.push(Code::original(
-            name.into(),
-            program,
-            id,
-            &mut self.heap,
-            self.observe_nodes,
-            self.defer_functions,
-        ));
+        let compiled = self.compiled(&program);
+        self.codes.push(Code::original(name.into(), program, id, compiled));
         self.loaded.insert(name.into(), id);
         self.code_revision += 1;
         id

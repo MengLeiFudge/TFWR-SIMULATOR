@@ -565,8 +565,13 @@ pub struct Heap {
     // Keep the default heap footprint to one optional pointer.
     #[allow(clippy::box_collection)]
     resource_hashes: Option<Box<HashMap<ResourceHashKey, ResourceHashes>>>,
-    symbols: HashMap<String, u32, std::hash::BuildHasherDefault<names::NameHasher>>,
+    symbols: Symbols,
 }
+
+/// Interned namespace names. Numbers are internal keys only: namespaces keep
+/// fields in insertion order and no number is ever observable by a script.
+#[derive(Default, Debug)]
+pub struct Symbols(HashMap<String, u32, std::hash::BuildHasherDefault<names::NameHasher>>);
 
 pub enum Utf16<'a> {
     Unit([u16; 1]),
@@ -689,15 +694,27 @@ impl Heap {
     }
     /// Namespace names are interned once; lookups then hash only a number.
     pub fn symbol(&mut self, name: &str) -> u32 {
-        if let Some(symbol) = self.symbols.get(name) {
+        if let Some(symbol) = self.symbols.0.get(name) {
             return *symbol;
         }
-        let symbol = self.symbols.len() as u32;
-        self.symbols.insert(name.to_owned(), symbol);
+        let symbol = self.symbols.0.len() as u32;
+        self.symbols.0.insert(name.to_owned(), symbol);
         symbol
     }
+    /// Hands the interner on, e.g. to the next run on this thread.
+    pub fn take_symbols(&mut self) -> Symbols {
+        std::mem::take(&mut self.symbols)
+    }
+    /// Adopts an earlier interner. Refused once this heap has interned names.
+    pub fn adopt_symbols(&mut self, symbols: Symbols) -> bool {
+        if !self.symbols.0.is_empty() {
+            return false;
+        }
+        self.symbols = symbols;
+        true
+    }
     pub fn store_get(&self, id: StoreId, name: &str) -> Option<(Value, bool)> {
-        self.store_get_symbol(id, *self.symbols.get(name)?)
+        self.store_get_symbol(id, *self.symbols.0.get(name)?)
     }
     #[inline]
     pub fn store_get_symbol(&self, id: StoreId, symbol: u32) -> Option<(Value, bool)> {
