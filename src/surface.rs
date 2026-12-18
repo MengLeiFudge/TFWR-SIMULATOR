@@ -1859,6 +1859,22 @@ fn direction_from_delta(delta: Position) -> Direction {
         Direction::South
     }
 }
+/// Directions ordered by their maze draws, ties in North, East, South, West
+/// order: the original stable sort. Each key holds its draw (sign-flipped, so
+/// unsigned order is signed order) above its direction index, so keys are
+/// unique and a branchless sorting network gives the same order.
+fn maze_order(draws: [i32; 4]) -> [Direction; 4] {
+    let mut keys = [0_u64; 4];
+    for (index, (key, draw)) in keys.iter_mut().zip(draws).enumerate() {
+        *key = (u64::from(draw as u32 ^ 0x8000_0000) << 2) | index as u64;
+    }
+    for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
+        let (low, high) = (keys[a].min(keys[b]), keys[a].max(keys[b]));
+        keys[a] = low;
+        keys[b] = high;
+    }
+    keys.map(|key| Direction::ALL[(key & 3) as usize])
+}
 impl World {
     fn allocate_entity(
         &mut self,
@@ -2889,35 +2905,11 @@ impl World {
         let mut previous_dead = false;
         while let Some(&current) = scratch.stack.last() {
             let p = Position::new(current as i32 % size, current as i32 / size);
-            let mut order = [
-                (
-                    self.random.maze.next_i32().map_err(stream_error)?,
-                    Direction::North,
-                ),
-                (
-                    self.random.maze.next_i32().map_err(stream_error)?,
-                    Direction::East,
-                ),
-                (
-                    self.random.maze.next_i32().map_err(stream_error)?,
-                    Direction::South,
-                ),
-                (
-                    self.random.maze.next_i32().map_err(stream_error)?,
-                    Direction::West,
-                ),
-            ];
-            // Stable 4-element insertion sort matching Vec::sort_by_key.
-            for i in 1..4 {
-                let key = order[i];
-                let mut j = i;
-                while j > 0 && order[j - 1].0 > key.0 {
-                    order[j] = order[j - 1];
-                    j -= 1;
-                }
-                order[j] = key;
+            let mut draws = [0; 4];
+            for draw in &mut draws {
+                *draw = self.random.maze.next_i32().map_err(stream_error)?;
             }
-            for (_, direction) in order {
+            for direction in maze_order(draws) {
                 let neighbor = p.offset(direction);
                 if neighbor.x >= 0 && neighbor.y >= 0 && neighbor.x < size && neighbor.y < size {
                     let index = (neighbor.x + size * neighbor.y) as usize;
@@ -4221,6 +4213,37 @@ mod pumpkin_tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod maze_order_tests {
+    use super::{Direction, maze_order};
+
+    #[test]
+    fn network_matches_the_stable_sort_with_ties() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for round in 0..200_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Narrow ranges force ties; wide ones cover the full i32 order.
+            let spread = [3, 1000, u32::MAX][round % 3];
+            let draws: [i32; 4] = std::array::from_fn(|lane| {
+                let bits = (state >> (lane * 16)) as u32;
+                let value = if spread == u32::MAX {
+                    bits
+                } else {
+                    bits % spread
+                };
+                value as i32
+            });
+            let mut expected: Vec<(i32, Direction)> =
+                draws.into_iter().zip(Direction::ALL).collect();
+            expected.sort_by_key(|pair| pair.0);
+            let expected: Vec<Direction> = expected.into_iter().map(|pair| pair.1).collect();
+            assert_eq!(maze_order(draws).to_vec(), expected, "{draws:?}");
         }
     }
 }
