@@ -162,12 +162,8 @@ pub fn execute_bytes(
         Preparation::Ready(prepared) => prepared,
         Preparation::ParseError(report) => return Ok(report),
     };
-    let mut result = prepared.run_seed_since(
-        prepared.seed,
-        entropy,
-        began,
-        &mut CodeCache::default(),
-    )?;
+    let mut result =
+        prepared.run_seed_since(prepared.seed, entropy, began, &mut CodeCache::default())?;
     prepared.attach_provenance(&mut result)?;
     Ok(result)
 }
@@ -307,9 +303,14 @@ pub fn run_seeds(
     stop: &AtomicBool,
     sink: impl Fn(i32, Result<Json, String>) + Sync,
 ) {
-    schedule(first, count, workers, stop, CodeCache::default, |cache, seed| {
-        sink(seed, prepared.run_seed_cached(seed, entropy, cache))
-    });
+    schedule(
+        first,
+        count,
+        workers,
+        stop,
+        CodeCache::default,
+        |cache, seed| sink(seed, prepared.run_seed_cached(seed, entropy, cache)),
+    );
 }
 
 /// Calls `job` once per seed in `first..first + count`, handing the next
@@ -748,9 +749,14 @@ mod tests {
         let start = i32::MAX - 9;
         for workers in [1, 4] {
             let seen = Mutex::new(vec![]);
-            schedule(start, 10, workers, &AtomicBool::new(false), || (), |_, seed| {
-                seen.lock().unwrap().push(seed)
-            });
+            schedule(
+                start,
+                10,
+                workers,
+                &AtomicBool::new(false),
+                || (),
+                |_, seed| seen.lock().unwrap().push(seed),
+            );
             let mut seen = seen.into_inner().unwrap();
             seen.sort();
             assert_eq!(seen, (start..=i32::MAX).collect::<Vec<_>>());
@@ -763,12 +769,19 @@ mod tests {
     fn schedule_stops_starting_seeds_after_stop() {
         let stop = AtomicBool::new(false);
         let seen = Mutex::new(vec![]);
-        schedule(1, 100, 1, &stop, || (), |_, seed| {
-            seen.lock().unwrap().push(seed);
-            if seed == 3 {
-                stop.store(true, Ordering::Relaxed);
-            }
-        });
+        schedule(
+            1,
+            100,
+            1,
+            &stop,
+            || (),
+            |_, seed| {
+                seen.lock().unwrap().push(seed);
+                if seed == 3 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            },
+        );
         assert_eq!(seen.into_inner().unwrap(), vec![1, 2, 3]);
     }
 }

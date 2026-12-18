@@ -238,8 +238,7 @@ impl Options {
         if let Some(count) = self.count {
             return self.execute_batch(&bundle, &request, count);
         }
-        let report =
-            run::execute_bytes(&bundle.data, &bundle.binding, &request, self.entropy())?;
+        let report = run::execute_bytes(&bundle.data, &bundle.binding, &request, self.entropy())?;
         let completed = report["status"] == "finished"
             && (self.leaderboard.is_none() || report["goal_met"] == true);
         let code = if completed {

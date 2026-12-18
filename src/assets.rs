@@ -898,12 +898,7 @@ impl Catalogue {
                     record,
                 };
                 let arc = Arc::new(value);
-                if name.is_empty()
-                    || self
-                        .entities
-                        .insert(name.clone(), arc.clone())
-                        .is_some()
-                {
+                if name.is_empty() || self.entities.insert(name.clone(), arc.clone()).is_some() {
                     return Err(AssetError(format!("invalid/duplicate entity {name:?}")));
                 }
                 self.entity_defs.push(arc);
@@ -917,9 +912,7 @@ impl Catalogue {
                 let name = record.string("objectName")?.to_owned();
                 let id = self.ground_order.len();
                 let arc_name: Arc<str> = Arc::from(name.as_str());
-                let name_hash = crate::value::string_hash(
-                    &name.encode_utf16().collect::<Vec<_>>(),
-                );
+                let name_hash = crate::value::string_hash(&name.encode_utf16().collect::<Vec<_>>());
                 let value = GroundDef {
                     id,
                     name: name.clone(),

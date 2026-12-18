@@ -885,8 +885,8 @@ impl World {
             Action::Clear => {
                 self.remove_spawned_drones()?;
                 self.non_zero_depth_cells = 0;
-        self.pumpkin_grid.reset(self.size.height);
-        self.clear_grid()?;
+                self.pumpkin_grid.reset(self.size.height);
+                self.clear_grid()?;
                 self.reset_drone(0)?;
                 clear_spawned = true;
                 operations = self.action_ops;
@@ -1258,13 +1258,8 @@ impl World {
                 let factor = self.factor(id)?;
                 let mut growth = self.entity_mut(id).unwrap().growth.take().unwrap();
                 let was_grown = growth.grown;
-                let immediate = growth.fertilize(
-                    number,
-                    mean,
-                    factor,
-                    &mut self.clock,
-                    Event::Grow(id),
-                );
+                let immediate =
+                    growth.fertilize(number, mean, factor, &mut self.clock, Event::Grow(id));
                 self.entity_mut(id).unwrap().growth = Some(growth);
                 if !was_grown && !immediate {
                     self.record_entity_timer_scheduled(id);
@@ -1359,11 +1354,7 @@ impl World {
             let def = self.def(def_id);
             if def.can_be_weird && has_growth {
                 let goo_max = def.goo_mesh_count as i32 - 1;
-                let goo = self
-                    .random
-                    .various
-                    .below(goo_max)
-                    .map_err(stream_error)?;
+                let goo = self.random.various.below(goo_max).map_err(stream_error)?;
                 let growth = self.entity_mut(neighbor).unwrap().growth.as_mut().unwrap();
                 growth.weird = !growth.weird;
                 growth.goo_index = goo;
@@ -1948,7 +1939,9 @@ impl World {
                 true,
             ),
             EntityClass::DeadPumpkin => (Kind::DeadPumpkin, false),
-            EntityClass::UndergroundTreasure => (Kind::UndergroundTreasure { path_length: 0 }, false),
+            EntityClass::UndergroundTreasure => {
+                (Kind::UndergroundTreasure { path_length: 0 }, false)
+            }
             EntityClass::Dynamite => (Kind::Dynamite, true),
             EntityClass::Rice => (Kind::Rice, true),
             EntityClass::Bamboo => (
@@ -2022,14 +2015,8 @@ impl World {
             let sample = self.random.various.next_double().map_err(stream_error)?;
             let factor = self.factor(id)?;
             let mut growth = self.entity_mut(id).unwrap().growth.take().unwrap();
-            let immediate = growth.restart(
-                sample,
-                dev,
-                mean,
-                factor,
-                &mut self.clock,
-                Event::Grow(id),
-            );
+            let immediate =
+                growth.restart(sample, dev, mean, factor, &mut self.clock, Event::Grow(id));
             let entity = self.entity_mut(id).unwrap();
             entity.growth = Some(growth);
             if !immediate {
@@ -2396,11 +2383,7 @@ impl World {
         }
         Ok(())
     }
-    fn collect_pairs_over(
-        &mut self,
-        items: &[(usize, f64)],
-        _duration: Duration,
-    ) -> Result<()> {
+    fn collect_pairs_over(&mut self, items: &[(usize, f64)], _duration: Duration) -> Result<()> {
         if items.is_empty() || items.iter().all(|(_, a)| *a == 0.0) {
             return Ok(());
         }
@@ -2907,10 +2890,22 @@ impl World {
         while let Some(&current) = scratch.stack.last() {
             let p = Position::new(current as i32 % size, current as i32 / size);
             let mut order = [
-                (self.random.maze.next_i32().map_err(stream_error)?, Direction::North),
-                (self.random.maze.next_i32().map_err(stream_error)?, Direction::East),
-                (self.random.maze.next_i32().map_err(stream_error)?, Direction::South),
-                (self.random.maze.next_i32().map_err(stream_error)?, Direction::West),
+                (
+                    self.random.maze.next_i32().map_err(stream_error)?,
+                    Direction::North,
+                ),
+                (
+                    self.random.maze.next_i32().map_err(stream_error)?,
+                    Direction::East,
+                ),
+                (
+                    self.random.maze.next_i32().map_err(stream_error)?,
+                    Direction::South,
+                ),
+                (
+                    self.random.maze.next_i32().map_err(stream_error)?,
+                    Direction::West,
+                ),
             ];
             // Stable 4-element insertion sort matching Vec::sort_by_key.
             for i in 1..4 {
@@ -2962,8 +2957,8 @@ impl World {
                     None,
                 )?;
                 let is_treasure = (x + size * y) as usize == treasure;
-                let entity =
-                    self.set_entity_by_id(position, if is_treasure { treasure_id } else { hedge_id })?;
+                let entity = self
+                    .set_entity_by_id(position, if is_treasure { treasure_id } else { hedge_id })?;
                 let walls = scratch.walls[(x + size * y) as usize].unwrap();
                 let kind = if is_treasure {
                     self.maze_treasure = Some((corner, size, position));
@@ -3409,12 +3404,7 @@ impl World {
         }
         let mut clock = Clock::new();
         clock.schedule(Event::WaterDecay, Duration::from_seconds(0.1));
-        let eid = |name: &str| {
-            catalogue
-                .entities
-                .get(name)
-                .map_or(0, |d| d.id as u16)
-        };
+        let eid = |name: &str| catalogue.entities.get(name).map_or(0, |d| d.id as u16);
         let ids = CachedIds {
             grass: eid("grass"),
             bush: eid("bush"),
@@ -3752,9 +3742,12 @@ impl World {
     ) -> Result<Advance> {
         debug_assert!(!self.unbounded_goal || goal.0 == i64::MAX);
         let record_discarded = !self.unbounded_goal || !self.retired.is_empty();
-        let next = self
-            .clock
-            .advance_with_discard(goal, execution_next, stop_on_finished, record_discarded);
+        let next = self.clock.advance_with_discard(
+            goal,
+            execution_next,
+            stop_on_finished,
+            record_discarded,
+        );
         if record_discarded {
             for event in self.clock.take_discarded() {
                 self.release_event(&event);

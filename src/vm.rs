@@ -648,7 +648,12 @@ impl Vm {
         }) {
             return Rc::clone(&entry.compiled);
         }
-        let compiled = Rc::new(compile::compile(program, &mut self.heap, observed, deferred));
+        let compiled = Rc::new(compile::compile(
+            program,
+            &mut self.heap,
+            observed,
+            deferred,
+        ));
         if self.cache.retain {
             self.cache.compiled.push(CachedCompile {
                 program: Arc::clone(program),
@@ -758,7 +763,8 @@ impl Vm {
     pub fn insert_shared_program(&mut self, name: &str, program: Arc<Program>) -> u32 {
         let id = self.codes.len() as u32;
         let compiled = self.compiled(&program);
-        self.codes.push(Code::original(name.into(), program, id, compiled));
+        self.codes
+            .push(Code::original(name.into(), program, id, compiled));
         self.loaded.insert(name.into(), id);
         self.code_revision += 1;
         id

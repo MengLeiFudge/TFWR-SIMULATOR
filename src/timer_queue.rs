@@ -76,7 +76,11 @@ impl<T: Copy> TimerQueue<T> {
                 let t2 = self.times[first + 2];
                 let t3 = self.times[first + 3];
                 // Preserve strict leftmost tie-breaking: `<` only replaces on strictly smaller.
-                let (b01, v01) = if t1 < t0 { (first + 1, t1) } else { (first, t0) };
+                let (b01, v01) = if t1 < t0 {
+                    (first + 1, t1)
+                } else {
+                    (first, t0)
+                };
                 let (b23, v23) = if t3 < t2 {
                     (first + 3, t3)
                 } else {

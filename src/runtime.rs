@@ -54,6 +54,68 @@ pub struct Execution<W = World> {
     collection_threshold: usize,
     proven_generation: u64,
     phase: phases::PhaseState,
+    schedule: Schedule,
+}
+
+/// Dense copy of what the scheduler passes read from each drone thread, so a
+/// round scans one small array instead of every boxed thread. Rows are
+/// refreshed after every change to a thread's counter, wait or request.
+#[derive(Default)]
+pub(crate) struct Schedule {
+    slots: Vec<Slot>,
+    /// An effect changed threads other than its caller, or the thread list.
+    stale: bool,
+}
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    op_count: f64,
+    flags: u8,
+}
+const LIVE: u8 = 1;
+const AWAITED: u8 = 2;
+const REQUEST: u8 = 4;
+/// Unconsumed operations: the counter differs from its consumed mark.
+const UNCONSUMED: u8 = 8;
+impl Slot {
+    fn of(state: Option<&Thread>) -> Self {
+        let Some(state) = state else {
+            return Self::default();
+        };
+        let mut flags = LIVE;
+        if state.awaited.is_some() {
+            flags |= AWAITED;
+        }
+        if state.request.is_some() {
+            flags |= REQUEST;
+        }
+        if state.op_count.to_bits() != state.last_consumed.to_bits() {
+            flags |= UNCONSUMED;
+        }
+        Self {
+            op_count: state.op_count,
+            flags,
+        }
+    }
+    #[inline]
+    fn running(self) -> bool {
+        self.flags & (LIVE | AWAITED) == LIVE
+    }
+}
+impl Schedule {
+    fn refresh_all(&mut self, states: &[Option<Box<Thread>>]) {
+        self.slots.clear();
+        self.slots
+            .extend(states.iter().map(|state| Slot::of(state.as_deref())));
+        self.stale = false;
+    }
+    #[inline]
+    fn refresh(&mut self, id: usize, states: &[Option<Box<Thread>>]) {
+        if self.stale || self.slots.len() != states.len() {
+            self.refresh_all(states);
+        } else {
+            self.slots[id] = Slot::of(states[id].as_deref());
+        }
+    }
 }
 impl<W: SchedulerWorld> Execution<W> {
     pub fn new(mut world: W, mut vm: Vm, entry: &str) -> Result<Self, String> {
@@ -90,6 +152,7 @@ impl<W: SchedulerWorld> Execution<W> {
             collection_threshold: 8192,
             proven_generation: 0,
             phase: Default::default(),
+            schedule: Schedule::default(),
         })
     }
     /// Attach already-initialized native state(s), including exact StartOpCount,
@@ -124,6 +187,7 @@ impl<W: SchedulerWorld> Execution<W> {
             collection_threshold: 8192,
             proven_generation: 0,
             phase: Default::default(),
+            schedule: Schedule::default(),
         }
     }
     pub fn advance(&mut self, goal: Duration, host: &mut impl Host) -> Result<Progress, String>
@@ -212,6 +276,7 @@ impl<W: SchedulerWorld> Execution<W> {
         self.vm.allow_locked_features = self.allow_locked_features;
         let target =
             (self.global_ops + 199.0_f64.min(budget.ratio(self.world.op_duration()))).floor();
+        self.schedule.refresh_all(&self.states);
         loop {
             let round = self.vm_round(target, host);
             if !self.commit_round(round, host)? {
@@ -220,6 +285,8 @@ impl<W: SchedulerWorld> Execution<W> {
         }
         Ok(())
     }
+    /// The schedule rows must match `states` on entry; both round functions
+    /// keep them current.
     #[inline(always)]
     fn vm_round(&mut self, target: f64, host: &mut impl Host) -> phases::Round {
         let previous = self.global_ops;
@@ -231,9 +298,15 @@ impl<W: SchedulerWorld> Execution<W> {
         let mut dependencies = self.phase.dependencies;
         let mut minimum: Option<f64> = None;
         let mut advance_ops = target;
-        for state in self.states.iter_mut().flatten() {
-            state.is_main = state.drone_id == main;
-            if state.request.is_none() && state.op_count <= target && state.awaited.is_none() {
+        for id in 0..self.schedule.slots.len() {
+            let mut slot = self.schedule.slots[id];
+            if slot.flags & LIVE == 0 {
+                continue;
+            }
+            if slot.flags & (AWAITED | REQUEST) == 0 && slot.op_count <= target {
+                let state = self.states[id].as_mut().unwrap();
+                // Only the VM reads this flag, and only while stepping.
+                state.is_main = state.drone_id == main;
                 if let Err(error) = self.vm.step(state, target, host) {
                     if error.key.ends_with("Exception") {
                         state.fault = Some(error);
@@ -248,14 +321,17 @@ impl<W: SchedulerWorld> Execution<W> {
                 }
                 // Only a stepped drone can have recorded new requirements.
                 dependencies |= !state.dependencies.is_empty();
-                if self.vm.observe_nodes && state.observer_paused {
+                let paused = self.vm.observe_nodes && state.observer_paused;
+                slot = Slot::of(Some(state));
+                self.schedule.slots[id] = slot;
+                if paused {
                     break;
                 }
             }
             // Stepping changes only this thread's counter. Accumulate the
             // original post-step bounds in the same ascending drone order.
-            if state.awaited.is_none() {
-                let value = state.op_count;
+            if slot.flags & AWAITED == 0 {
+                let value = slot.op_count;
                 minimum = Some(match minimum {
                     Some(known) if !(value < known || value.is_nan()) => known,
                     _ => value,
@@ -302,52 +378,54 @@ impl<W: SchedulerWorld> Execution<W> {
         if dependencies {
             self.check_dependencies()?;
             self.phase.dependencies = false;
+            self.schedule.refresh_all(&self.states);
         }
         self.world.add_operations(advance_ops - previous)?;
         let mut power = None;
         if !self.stopped && !self.world.paused() {
             let mut consumed = 0.0;
-            for state in self.states.iter_mut().flatten() {
-                // An unchanged counter contributes exactly +0.0.
-                if state.op_count.to_bits() != state.last_consumed.to_bits() {
-                    consumed += state.consume_ops();
+            // Rows without unconsumed operations would contribute exactly +0.0.
+            for (slot, state) in self.schedule.slots.iter_mut().zip(&mut self.states) {
+                if slot.flags & UNCONSUMED != 0 {
+                    consumed += state.as_mut().unwrap().consume_ops();
+                    slot.flags &= !UNCONSUMED;
                 }
             }
-            let mut id = 0;
-            while id < self.states.len() {
-                if self.global_ops > target {
-                    break;
-                }
-                if self.vm.observe_nodes
-                    && let Some(state) = self.states[id].as_ref()
-                    && state.native_debug_yield == 2
-                    && state.awaited.is_none()
-                {
-                    self.world.debugger_yield(id, true)?;
-                    id += 1;
-                    continue;
-                }
-                if self.states[id].as_ref().is_some_and(|state| {
-                    state.awaited.is_none()
-                        && state.request.is_some()
-                        && state.op_count <= self.global_ops
-                }) {
-                    let state = self.states[id].as_mut().unwrap();
-                    if let Some((value, operations)) =
-                        self.world.read_query(id, state.request.as_ref().unwrap())
+            // The global counter is fixed for this pass.
+            if self.global_ops.partial_cmp(&target) != Some(std::cmp::Ordering::Greater) {
+                let mut id = 0;
+                while id < self.schedule.slots.len() {
+                    if self.vm.observe_nodes
+                        && let Some(state) = self.states[id].as_ref()
+                        && state.native_debug_yield == 2
+                        && state.awaited.is_none()
                     {
-                        let request = state.request.take().unwrap();
-                        state.complete_request(value, operations, false);
-                        state.recycle_arguments(request.arguments);
-                        consumed += state.consume_ops();
-                    } else {
-                        consumed += self.apply_effect(id, host)?;
+                        self.world.debugger_yield(id, true)?;
+                        id += 1;
+                        continue;
                     }
-                    if self.stopped || self.native_fault.is_some() {
-                        break;
+                    let slot = self.schedule.slots[id];
+                    if slot.flags & (LIVE | AWAITED | REQUEST) == LIVE | REQUEST
+                        && slot.op_count <= self.global_ops
+                    {
+                        let state = self.states[id].as_mut().unwrap();
+                        if let Some((value, operations)) =
+                            self.world.read_query(id, state.request.as_ref().unwrap())
+                        {
+                            let request = state.request.take().unwrap();
+                            state.complete_request(value, operations, false);
+                            state.recycle_arguments(request.arguments);
+                            consumed += state.consume_ops();
+                        } else {
+                            consumed += self.apply_effect(id, host)?;
+                        }
+                        self.schedule.refresh(id, &self.states);
+                        if self.stopped || self.native_fault.is_some() {
+                            break;
+                        }
                     }
+                    id += 1;
                 }
-                id += 1;
             }
             if self.native_fault.is_none() {
                 power = Some(consumed);
@@ -381,9 +459,9 @@ impl<W: SchedulerWorld> Execution<W> {
     }
     fn minimum_running(&self, fallback: f64) -> (f64, bool) {
         let mut minimum: Option<f64> = None;
-        for state in self.states.iter().flatten() {
-            if state.awaited.is_none() {
-                let value = state.op_count;
+        for slot in &self.schedule.slots {
+            if slot.running() {
+                let value = slot.op_count;
                 minimum = Some(match minimum {
                     Some(known) if !(value < known || value.is_nan()) => known,
                     _ => value,
@@ -489,6 +567,7 @@ impl<W: SchedulerWorld> Execution<W> {
                     value = state.active.value;
                 }
                 builtin::TERMINATED => {
+                    self.schedule.stale = true;
                     value = state.active.value;
                     for index in 0..self.states.len() {
                         if self.states[index]
@@ -532,6 +611,7 @@ impl<W: SchedulerWorld> Execution<W> {
                     operations = 0.0;
                 }
                 builtin::SPAWN_DRONE => {
+                    self.schedule.stale = true;
                     let count = 1 + self.states.iter().flatten().count();
                     if count >= self.world.max_drones() {
                         value = Value::None;
@@ -685,6 +765,7 @@ impl<W: SchedulerWorld> Execution<W> {
                         self.has_jumped = self.world.has_jumped().unwrap_or(true);
                     }
                     if code == builtin::SET_EXECUTION_SPEED {
+                        self.schedule.stale = true;
                         for (index, other) in self.states.iter_mut().enumerate() {
                             if let (Some(other), Some(remaining)) =
                                 (other, self.world.digging_remaining(index))
@@ -697,6 +778,7 @@ impl<W: SchedulerWorld> Execution<W> {
                             }
                         }
                     }
+                    self.schedule.stale |= !reply.rebases.is_empty();
                     for rebase in reply.rebases {
                         if let Some(other) =
                             self.states.get_mut(rebase.drone).and_then(Option::as_mut)
@@ -766,6 +848,7 @@ impl<W: SchedulerWorld> Execution<W> {
         state.recycle_arguments(request.arguments);
         let consumed = state.consume_ops();
         if clear {
+            self.schedule.stale = true;
             self.world
                 .event(SchedulerEvent::Cleared { caller: id }, &self.vm)?;
             self.states.clear();

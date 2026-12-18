@@ -113,6 +113,7 @@ impl<W: SchedulerWorld> Execution<W> {
             .floor();
         }
         self.vm.allow_locked_features = self.allow_locked_features;
+        self.schedule.refresh_all(&self.states);
         let round = self.vm_round(self.phase.target, host);
         self.phase.serial = self
             .phase
@@ -172,6 +173,7 @@ impl<W: SchedulerWorld> Execution<W> {
         let decision = if let Some(decision) = self.phase_decision() {
             decision
         } else {
+            self.schedule.refresh_all(&self.states);
             let continuing = match self.commit_round(round, host) {
                 Ok(value) => value,
                 Err(error) => {

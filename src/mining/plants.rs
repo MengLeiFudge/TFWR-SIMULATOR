@@ -98,10 +98,7 @@ impl World {
                 let depth = self.at(position).depth;
                 let ground = self.mining_ground(Point::new(position.x, position.y, depth))?;
                 if ground.is("soot") {
-                    self.score_mining_sweeper(
-                        Point::new(position.x, position.y, depth - 1),
-                        true,
-                    )?;
+                    self.score_mining_sweeper(Point::new(position.x, position.y, depth - 1), true)?;
                 }
             }
             _ => (),
