@@ -256,7 +256,7 @@ pub struct World {
     pumpkin_groups: BTreeMap<EntityId, Rectangle>,
     pumpkins: BTreeMap<Position, EntityId>,
     snakes: BTreeMap<usize, Snake>,
-    retired: BTreeMap<EntityId, (Entity, usize)>,
+    retired: crate::fxhash::FxHashMap<EntityId, (Entity, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,17 +290,42 @@ struct SnakeScratch {
     surface: Vec<Position>,
 }
 impl Rectangle {
-    fn contains(self, p: Position) -> bool {
-        p.x >= self.minimum.x
-            && p.y >= self.minimum.y
-            && p.x <= self.minimum.x + self.size
-            && p.y <= self.minimum.y + self.size
-    }
     fn positions(self) -> impl Iterator<Item = Position> {
         (self.minimum.x..=self.minimum.x + self.size).flat_map(move |x| {
             (self.minimum.y..=self.minimum.y + self.size).map(move |y| Position::new(x, y))
         })
     }
+}
+
+/// For each cell of an n-by-n board (row-major, `x + n * y`), the side of the
+/// largest square whose top-left corner is that cell and whose cells all hold
+/// pumpkins of one depth, plus the largest such side (at least 1).
+fn pumpkin_squares<T: Copy + PartialEq>(depth: &[Option<T>], n: i32) -> (Vec<i32>, i32) {
+    let mut squares = vec![0_i32; depth.len()];
+    let mut largest = 1;
+    let row = n.max(0) as usize;
+    for y in (0..n).rev() {
+        for x in (0..n).rev() {
+            let index = (x + n * y) as usize;
+            let Some(own) = depth[index] else { continue };
+            squares[index] = if x + 1 < n && y + 1 < n {
+                let same = |other: usize| {
+                    if depth[other] == Some(own) {
+                        squares[other]
+                    } else {
+                        0
+                    }
+                };
+                1 + same(index + 1)
+                    .min(same(index + row))
+                    .min(same(index + row + 1))
+            } else {
+                1
+            };
+            largest = largest.max(squares[index]);
+        }
+    }
+    (squares, largest)
 }
 
 fn stream_error(error: impl std::fmt::Display) -> Error {
@@ -1935,7 +1960,13 @@ impl World {
         }
         Ok(())
     }
-    #[allow(clippy::needless_range_loop)] // Native in-place DP sweep order is observable.
+    /// Groups a newly grown pumpkin into the largest square that contains it.
+    ///
+    /// The game sweeps an n-by-n DP once per possible square size and then
+    /// scans every cell in row-major order. This computes the same table with
+    /// the equivalent single-pass recurrence (largest same-depth square whose
+    /// top-left corner is each cell) and scans only the cells whose square can
+    /// contain the new pumpkin, in the same order, so the selection is identical.
     fn add_pumpkin(&mut self, id: EntityId) -> Result<()> {
         let position = self
             .entity(id)
@@ -1943,56 +1974,34 @@ impl World {
             .position;
         self.pumpkins.insert(position, id);
         let n = self.size.height;
-        let mut dp = vec![(0, 0); (n * n) as usize];
-        for index in 0..dp.len() {
-            let p = Position::new(index as i32 % n, index as i32 / n);
-            if let Some(id) = self.pumpkins.get(&p)
+        let cells = (n.max(0) * n.max(0)) as usize;
+        let mut depth: Vec<Option<_>> = vec![None; cells];
+        for (p, id) in &self.pumpkins {
+            if (0..n).contains(&p.x)
+                && (0..n).contains(&p.y)
                 && let Some(entity) = self.entity(*id)
             {
-                dp[index] = (1, entity.depth);
+                depth[(p.x + n * p.y) as usize] = Some(entity.depth);
             }
         }
-        let mut growing = true;
-        let mut side = 1;
-        while growing {
-            side += 1;
-            growing = false;
-            for index in 0..dp.len() {
-                let x = index as i32 % n;
-                let y = index as i32 / n;
-                if x + 1 < n && y + 1 < n {
-                    let a = dp[index];
-                    let b = dp[(x + 1 + n * y) as usize];
-                    let c = dp[(x + n * (y + 1)) as usize];
-                    let d = dp[(x + 1 + n * (y + 1)) as usize];
-                    if a.0 == side - 1
-                        && b.0 == side - 1
-                        && c.0 == side - 1
-                        && d.0 == side - 1
-                        && a.1 == b.1
-                        && a.1 == c.1
-                        && a.1 == d.1
-                    {
-                        dp[index].0 = side;
-                        growing = true;
-                    }
-                }
-            }
-        }
-        side -= 1;
+        let (squares, largest) = pumpkin_squares(&depth, n);
         let mut selected = Rectangle {
             minimum: position,
             size: 0,
         };
+        let mut side = largest;
         'search: while side > 1 {
-            for index in 0..dp.len() {
-                let rect = Rectangle {
-                    minimum: Position::new(index as i32 % n, index as i32 / n),
-                    size: side - 1,
-                };
-                if dp[index].0 >= side && rect.contains(position) && !self.pumpkin_overlap(rect) {
-                    selected = rect;
-                    break 'search;
+            let reach = side - 1;
+            for y in (position.y - reach).max(0)..=position.y.min(n - 1) {
+                for x in (position.x - reach).max(0)..=position.x.min(n - 1) {
+                    let rect = Rectangle {
+                        minimum: Position::new(x, y),
+                        size: reach,
+                    };
+                    if squares[(x + n * y) as usize] >= side && !self.pumpkin_overlap(rect) {
+                        selected = rect;
+                        break 'search;
+                    }
                 }
             }
             side -= 1;
@@ -2921,7 +2930,7 @@ impl World {
             pumpkin_groups: BTreeMap::new(),
             pumpkins: BTreeMap::new(),
             snakes: BTreeMap::new(),
-            retired: BTreeMap::new(),
+            retired: Default::default(),
         };
         world.underground.generation = crate::underground::generate::Generation {
             enabled: config.fully_generate_underground,
@@ -3424,5 +3433,69 @@ impl World {
         self.remove_spawned_drones()?;
         self.clock.paused = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pumpkin_tests {
+    use super::pumpkin_squares;
+
+    /// The game's original multi-pass sweep, kept verbatim as the reference.
+    fn sweep(depth: &[Option<i32>], n: i32) -> (Vec<i32>, i32) {
+        let mut dp: Vec<(i32, i32)> = depth
+            .iter()
+            .map(|cell| cell.map_or((0, 0), |depth| (1, depth)))
+            .collect();
+        let mut growing = true;
+        let mut side = 1;
+        while growing {
+            side += 1;
+            growing = false;
+            for index in 0..dp.len() {
+                let x = index as i32 % n;
+                let y = index as i32 / n;
+                if x + 1 < n && y + 1 < n {
+                    let a = dp[index];
+                    let b = dp[(x + 1 + n * y) as usize];
+                    let c = dp[(x + n * (y + 1)) as usize];
+                    let d = dp[(x + 1 + n * (y + 1)) as usize];
+                    if a.0 == side - 1
+                        && b.0 == side - 1
+                        && c.0 == side - 1
+                        && d.0 == side - 1
+                        && a.1 == b.1
+                        && a.1 == c.1
+                        && a.1 == d.1
+                    {
+                        dp[index].0 = side;
+                        growing = true;
+                    }
+                }
+            }
+        }
+        (dp.into_iter().map(|cell| cell.0).collect(), side - 1)
+    }
+
+    #[test]
+    fn matches_the_original_sweep_on_random_boards() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |limit: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % limit
+        };
+        for _ in 0..4000 {
+            let n = 1 + next(12) as i32;
+            let density = 1 + next(10);
+            let depths = 1 + next(3) as i32;
+            let depth: Vec<Option<i32>> = (0..n * n)
+                .map(|_| (next(10) < density).then(|| next(depths as u64) as i32))
+                .collect();
+            let (expected, largest) = sweep(&depth, n);
+            let (squares, fast_largest) = pumpkin_squares(&depth, n);
+            assert_eq!(squares, expected, "n={n} depth={depth:?}");
+            assert_eq!(fast_largest, largest.max(1));
+        }
     }
 }

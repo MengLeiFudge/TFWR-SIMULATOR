@@ -1,7 +1,6 @@
 //! Simulation clock and event queue. Gameplay events are typed by the owning
 //! world; the VM supplies its next execution deadline and consumes Execute work.
 use crate::{numeric::Duration, timer_queue::TimerQueue};
-use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TimerOwner {
@@ -39,7 +38,7 @@ pub struct Clock<E> {
     free: Vec<usize>,
     discarded: Vec<E>,
     event_owner: Option<fn(&E) -> Option<TimerOwner>>,
-    owner_counts: HashMap<TimerOwner, usize>,
+    owner_counts: crate::fxhash::FxHashMap<TimerOwner, usize>,
 }
 
 impl<E> Default for Clock<E> {
@@ -58,7 +57,7 @@ impl<E> Clock<E> {
             free: vec![],
             discarded: vec![],
             event_owner: None,
-            owner_counts: HashMap::new(),
+            owner_counts: Default::default(),
         }
     }
 

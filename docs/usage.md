@@ -19,19 +19,32 @@ The first invocation looks in common Steam libraries and caches the data it need
 tfwr-sim extract --game-root "path/to/The Farmer Was Replaced"
 ```
 
-Choose another cache with `--assets-dir PATH` or `TFWR_ASSETS_DIR`. A local `.tfwr/` directory takes priority over the default user cache. The default is `%LOCALAPPDATA%\TFWR-RUST` on Windows and `$XDG_CACHE_HOME/tfwr-rust` or `~/.cache/tfwr-rust` on Linux.
+Choose another cache with `--assets-dir PATH` or `TFWR_ASSETS_DIR`. A local `.tfwr/` directory takes priority over the default user cache. The default is `%LOCALAPPDATA%\TFWR-SIMULATOR` on Windows and `$XDG_CACHE_HOME/tfwr-simulator` or `~/.cache/tfwr-simulator` on Linux.
 
 Automatic setup supports Steam build `26732695`. Previously extracted bundles from supported build `26462009` also work with `--assets-dir`.
 
-## Try an offline leaderboard
+## Test across seeds
 
 ```sh
 tfwr-sim list leaderboards
 tfwr-sim my_hay_script.py --leaderboard hay_single
-tfwr-sim my_hay_script.py --leaderboard hay_single --seed 1 --count 500 --jobs 8
+tfwr-sim my_hay_script.py --leaderboard hay_single --seed 1 --count 500
 ```
 
-Batch workers each run independent worlds. Results stay in seed order. A batch passes when every seed reaches its goal and finishes with one drone. There is no online submission.
+`--count N` runs seeds `--seed` through `--seed + N - 1` on all logical CPUs (choose fewer with `--jobs`). Each seed is an independent world. A leaderboard seed passes when the script finishes, meets the goal and ends with one drone; a custom simulation seed passes when it finishes. The summary reports the pass rate, mean, percentiles and the best and worst seeds, and groups failures by error and line. The exit status is nonzero if any seed fails.
+
+- `--csv FILE` writes one row per seed.
+- `--json` prints every seed's full report.
+- `--fail-fast` stops starting new seeds after the first failure.
+- `--repeatable` derives each world's entropy from its seed. The game itself uses OS entropy, so this does not predict real runs; it makes reruns and A/B comparisons see identical worlds.
+
+## Web UI
+
+```sh
+tfwr-sim ui [--port 7341] [--no-open]
+```
+
+The page lists your game save folders. Pick one (or type any folder, or upload files), choose the entry script, leaderboard and seed range, and press Run. Folders are re-read on every run, so edits made in the game or an editor are picked up. Results stream in as seeds finish. The server listens only on 127.0.0.1 and refuses requests from other sites.
 
 ## Set up a simulation
 

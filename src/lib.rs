@@ -12,6 +12,7 @@ pub mod crops;
 pub mod decimal;
 pub mod drone;
 pub mod farm;
+pub mod fxhash;
 pub mod host;
 pub mod lexer;
 pub mod live;
