@@ -57,8 +57,13 @@ impl Math for UnavailableMath {
 #[derive(Clone, Debug)]
 pub struct Unlocks {
     entries: Vec<(String, i32)>,
+    /// Each entry's level as `num` reports it: zero when the DLC its key
+    /// belongs to is not installed. Fixed per key, as `installed_dlcs` is.
+    effective: Vec<i32>,
     indices: crate::fxhash::FxHashMap<String, usize>,
-    pub installed_dlcs: u32,
+    /// `num` of each catalogue unlock, indexed by `UnlockDef::id`.
+    by_id: Vec<i32>,
+    installed_dlcs: u32,
     pub speed_upgrades: i32,
     pub digging_upgrades: i32,
     /// Static unlock names already proven unlocked; cleared by every change.
@@ -71,7 +76,9 @@ impl Unlocks {
     pub fn new(installed_dlcs: u32) -> Self {
         Self {
             entries: vec![],
+            effective: vec![],
             indices: crate::fxhash::FxHashMap::default(),
+            by_id: vec![],
             installed_dlcs,
             speed_upgrades: 0,
             digging_upgrades: 0,
@@ -98,12 +105,18 @@ impl Unlocks {
             .get(key)
             .map_or(0, |index| self.entries[*index].1)
     }
-    pub fn num(&self, key: &str, catalogue: &Catalogue) -> i32 {
-        if catalogue.dlc_for_key(key).allowed(self.installed_dlcs) {
-            self.raw(key)
-        } else {
-            0
-        }
+    pub fn installed_dlcs(&self) -> u32 {
+        self.installed_dlcs
+    }
+    pub fn num(&self, key: &str, _catalogue: &Catalogue) -> i32 {
+        self.indices
+            .get(key)
+            .map_or(0, |index| self.effective[*index])
+    }
+    /// `num` of the catalogue unlock with this `UnlockDef::id`.
+    #[inline]
+    pub fn num_id(&self, id: usize) -> i32 {
+        self.by_id.get(id).copied().unwrap_or(0)
     }
     pub fn num_definition(&self, definition: &UnlockDef) -> i32 {
         if definition.dlc.allowed(self.installed_dlcs) {
@@ -125,12 +138,28 @@ impl Unlocks {
         self.generation += 1;
         let speed = key == "speed";
         let mining = key == "mining";
+        let effective = if catalogue
+            .dlc_for_key(key.as_ref())
+            .allowed(self.installed_dlcs)
+        {
+            level
+        } else {
+            0
+        };
+        if let Some(definition) = catalogue.unlocks.get(key.as_ref()) {
+            if self.by_id.len() <= definition.id {
+                self.by_id.resize(definition.id + 1, 0);
+            }
+            self.by_id[definition.id] = effective;
+        }
         if let Some(index) = self.indices.get(key.as_ref()) {
             self.entries[*index].1 = level;
+            self.effective[*index] = effective;
         } else {
             let index = self.entries.len();
             let key = key.into_owned();
             self.entries.push((key.clone(), level));
+            self.effective.push(effective);
             self.indices.insert(key, index);
         }
         if speed {

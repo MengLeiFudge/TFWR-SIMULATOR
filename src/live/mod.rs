@@ -638,7 +638,7 @@ impl LiveGame {
             .as_ref()
             .map(|e| &e.world)
             .or(self.world.as_ref())?;
-        (world.unlocks.installed_dlcs & 1 != 0).then_some(&world.underground)
+        (world.unlocks.installed_dlcs() & 1 != 0).then_some(&world.underground)
     }
 
     pub fn view(&self) -> View {

@@ -214,6 +214,11 @@ impl Default for Config {
     }
 }
 
+/// How often a watering or fertilizer unlock at `level` delivers.
+fn receive_interval(level: i32) -> Duration {
+    Duration::from_seconds(20.0 / 1_i32.wrapping_shl(level as u32) as f64)
+}
+
 pub struct World {
     #[cfg(feature = "ordinary-farm")]
     pub(crate) controller_events: crate::live::events::ControllerEvents,
@@ -268,6 +273,8 @@ pub struct World {
     ids: CachedIds,
     /// The ground maze cells and regrowth set most often.
     pub(crate) grassland: Option<Arc<crate::assets::GroundDef>>,
+    /// The unlock id of each entity definition's yield upgrade, by entity id.
+    yield_unlocks: Box<[Option<usize>]>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -287,6 +294,9 @@ struct CachedIds {
     weird_item: Option<usize>,
     cactus_item: Option<usize>,
     bone_item: Option<usize>,
+    polyculture_unlock: Option<usize>,
+    watering_unlock: Option<usize>,
+    fertilizer_unlock: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1010,7 +1020,7 @@ impl World {
             return Ok(());
         }
         let known = self.catalogue.unlocks.values().any(|definition| {
-            definition.dlc.allowed(self.unlocks.installed_dlcs)
+            definition.dlc.allowed(self.unlocks.installed_dlcs())
                 && (definition.name == name
                     || definition
                         .unlock_names
@@ -1043,7 +1053,7 @@ impl World {
             return Ok(false);
         }
         self.assert_unlocked(&definition.name)?;
-        let multiplier = planting_multiplier(self.num_unlocked(&definition.yield_upgrade));
+        let multiplier = planting_multiplier(self.yield_level(definition));
         if !self
             .stock
             .remove_scaled(&definition.cost.amounts, multiplier)
@@ -2285,15 +2295,15 @@ impl World {
                 .get(&self.at(entity.position).ground)
                 .ok_or_else(|| Error("unknown_ground".into()))?;
             yield_factor(
-                self.num_unlocked(&definition.yield_upgrade),
+                self.yield_level(definition),
                 self.harvest_factor,
                 self.has_companion(entity, definition),
-                self.num_unlocked("polyculture"),
+                self.unlock_level(self.ids.polyculture_unlock, "polyculture"),
                 ground.yield_multiplier_for_growables,
             )
         } else {
             (1_i32
-                .wrapping_shl(self.num_unlocked(&definition.yield_upgrade).wrapping_sub(1) as u32)
+                .wrapping_shl(self.yield_level(definition).wrapping_sub(1) as u32)
                 .max(1))
             .wrapping_mul(self.harvest_factor) as f64
         };
@@ -3106,15 +3116,15 @@ impl World {
                 .get(&self.at(entity.position).ground)
                 .ok_or_else(|| Error("unknown_ground".into()))?;
             yield_factor(
-                self.num_unlocked(&definition.yield_upgrade),
+                self.yield_level(definition),
                 self.harvest_factor,
                 self.has_companion(entity, definition),
-                self.num_unlocked("polyculture"),
+                self.unlock_level(self.ids.polyculture_unlock, "polyculture"),
                 ground.yield_multiplier_for_growables,
             )
         } else {
             (1_i32
-                .wrapping_shl(self.num_unlocked(&definition.yield_upgrade).wrapping_sub(1) as u32)
+                .wrapping_shl(self.yield_level(definition).wrapping_sub(1) as u32)
                 .max(1))
             .wrapping_mul(self.harvest_factor) as f64
         };
@@ -3416,7 +3426,15 @@ impl World {
             weird_item: catalogue.item_id("weird_substance").ok(),
             cactus_item: catalogue.item_id("cactus").ok(),
             bone_item: catalogue.item_id("bone").ok(),
+            polyculture_unlock: catalogue.unlocks.get("polyculture").map(|u| u.id),
+            watering_unlock: catalogue.unlocks.get("watering").map(|u| u.id),
+            fertilizer_unlock: catalogue.unlocks.get("fertilizer").map(|u| u.id),
         };
+        let yield_unlocks = catalogue
+            .entity_defs
+            .iter()
+            .map(|d| catalogue.unlocks.get(&d.yield_upgrade).map(|u| u.id))
+            .collect();
         let mut world = Self {
             #[cfg(feature = "ordinary-farm")]
             controller_events: Default::default(),
@@ -3485,6 +3503,7 @@ impl World {
             maze_scratch: MazeScratch::default(),
             ids,
             grassland,
+            yield_unlocks,
         };
         world.underground.generation = crate::underground::generate::Generation {
             enabled: config.fully_generate_underground,
@@ -3522,12 +3541,13 @@ impl World {
         } else {
             world.generate_world()?;
         }
-        world
-            .clock
-            .schedule(Event::ReceiveWater, world.receive_interval("watering"));
+        world.clock.schedule(
+            Event::ReceiveWater,
+            receive_interval(world.num_unlocked("watering")),
+        );
         world.clock.schedule(
             Event::ReceiveFertilizer,
-            world.receive_interval("fertilizer"),
+            receive_interval(world.num_unlocked("fertilizer")),
         );
         world
             .clock
@@ -3602,6 +3622,20 @@ impl World {
     pub fn num_unlocked(&self, name: &str) -> i32 {
         self.unlocks.num(name, &self.catalogue)
     }
+    /// `num_unlocked(name)`, read by catalogue id when `name` has one.
+    #[inline]
+    fn unlock_level(&self, id: Option<usize>, name: &str) -> i32 {
+        match id {
+            Some(id) => self.unlocks.num_id(id),
+            None => self.num_unlocked(name),
+        }
+    }
+    /// `num_unlocked` of an entity definition's yield upgrade.
+    #[inline]
+    fn yield_level(&self, definition: &crate::assets::EntityDef) -> i32 {
+        let id = self.yield_unlocks.get(definition.id).copied().flatten();
+        self.unlock_level(id, &definition.yield_upgrade)
+    }
     pub fn max_speed(&self) -> Result<f64> {
         let power_id = self
             .ids
@@ -3620,9 +3654,7 @@ impl World {
     pub fn consume_power_operations(&mut self, ops: f64) {
         self.used_power += ops / 200.0 / 30.0;
     }
-    fn receive_interval(&self, name: &str) -> Duration {
-        Duration::from_seconds(20.0 / 1_i32.wrapping_shl(self.num_unlocked(name) as u32) as f64)
-    }
+
     fn initial_unlock(&mut self, name: &str, reset: bool) -> Result<()> {
         let split = name
             .rsplit_once('_')
@@ -3818,16 +3850,21 @@ impl World {
                     .schedule(Event::WaterDecay, Duration::from_seconds(0.1));
             }
             Event::ReceiveWater | Event::ReceiveFertilizer => {
-                let (name, item_id) = if matches!(event, Event::ReceiveWater) {
-                    ("watering", self.ids.water_item)
+                let (name, unlock, item_id) = if matches!(event, Event::ReceiveWater) {
+                    ("watering", self.ids.watering_unlock, self.ids.water_item)
                 } else {
-                    ("fertilizer", self.ids.fertilizer_item)
+                    (
+                        "fertilizer",
+                        self.ids.fertilizer_unlock,
+                        self.ids.fertilizer_item,
+                    )
                 };
-                if self.num_unlocked(name) > 0 {
+                let level = self.unlock_level(unlock, name);
+                if level > 0 {
                     let id = item_id.ok_or_else(|| Error("unknown_item".into()))?;
                     self.stock.add_item(id, self.harvest_factor as f64);
                 }
-                self.clock.schedule(event, self.receive_interval(name));
+                self.clock.schedule(event, receive_interval(level));
             }
             Event::UsePower => {
                 let id = self

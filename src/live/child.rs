@@ -65,7 +65,7 @@ impl LiveGame {
             &self.catalogue,
             call.unlocks,
             call.items,
-            world.unlocks.installed_dlcs,
+            world.unlocks.installed_dlcs(),
             call.seed,
             &hats,
         )

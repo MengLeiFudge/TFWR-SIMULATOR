@@ -59,7 +59,7 @@ impl Generator<'_> {
             .map(|(name, def)| (name.clone(), Ground::new(def)))
             .collect::<BTreeMap<_, _>>();
         let dirt = Ground::named(self.catalogue, "dirt")?;
-        if self.unlocks.installed_dlcs & 1 == 0 {
+        if self.unlocks.installed_dlcs() & 1 == 0 {
             chunk.tiles.fill(dirt);
             chunk.initialize_presence(true);
             return Ok(chunk);
