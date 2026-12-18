@@ -48,6 +48,7 @@ This opens a local page where you pick a save folder (or upload scripts), choose
 
 - If Steam is somewhere unusual, add `--game-root "path/to/The Farmer Was Replaced"` on the first run.
 - Automatic setup supports Steam build `26732695`.
+- For the fastest binary, build it profile-guided on your own scripts with `tools/pgo_build.py` ([how](docs/usage.md#build-a-faster-binary)).
 - The game draws fresh OS entropy for every run, so the same seed can give different worlds. `--repeatable` derives the entropy from the seed instead, so two scripts (or two versions of one) can be compared on identical worlds.
 - TFWR Simulator is unofficial and runs locally against your own copy of the game. There is no online submission.
 

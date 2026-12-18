@@ -66,3 +66,16 @@ tfwr-sim list unlocks
 ```
 
 Use `--mining-dlc` for Mining scenarios. Run `tfwr-sim --help` for the full command list.
+
+## Build a faster binary
+
+A profile-guided build trained on your own scripts typically runs 1.05x to 1.2x faster than the plain release build. Results are unchanged.
+
+```sh
+rustup component add llvm-tools
+python3 tools/pgo_build.py path/to/hay.py:hay path/to/maze.py:maze path/to/carrots.py:carrots
+```
+
+Each argument is an entry script and its leaderboard; append `:mining` for the Mining DLC. Train on the kinds of scripts you run, ideally a mix of single- and multi-drone routes. The binary is written to `target/pgo/release/tfwr-sim`.
+
+Batches keep each worker's heap in large pages, so a large multi-drone route can use over a hundred megabytes per worker. Pass a smaller `--jobs` if memory is tight.
