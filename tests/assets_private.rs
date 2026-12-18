@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf};
-use tfwr_engine::assets::{Catalogue, SourceBinding};
+use tfwr_sim::assets::{Catalogue, SourceBinding};
 
 fn hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes)

@@ -3,42 +3,59 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::IsTerminal,
     path::{Path, PathBuf},
     process::ExitCode,
     slice::Iter,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    time::Instant,
 };
-use tfwr_engine::run;
+use tfwr_sim::run;
 
 const HELP: &str = "\
-Run scripts from The Farmer Was Replaced.
+Simulate scripts from The Farmer Was Replaced without the game.
 \nUsage:
-  tfwr-engine script.py [options]
-  tfwr-engine extract [--game-root PATH] [--assets-dir PATH]
-  tfwr-engine list <leaderboards|items|unlocks>
-\nOptions:
-  --json                   Print the full result as JSON.
-  --game-root PATH         Read data from this Steam installation.
-  --assets-dir PATH        Use a specific local asset bundle directory.
-  --seed N                 Set the game seed (default: 1).
+  tfwr-sim script.py [options]
+  tfwr-sim ui [--port N] [--no-open] [asset options]
+  tfwr-sim extract [--game-root PATH] [--assets-dir PATH]
+  tfwr-sim list <leaderboards|items|unlocks>
+\nRun options:
   --leaderboard NAME       Use a leaderboard's offline start and goal.
-  --count N                Run N consecutive leaderboard seeds.
-  --jobs N                 Max batch workers (default: 1).
   --simulation FILE        Read starting items, unlocks, globals, and hats from JSON.
+  --seed N                 Set the game seed, or the first seed of a batch (default: 1).
+  --count N                Run N consecutive seeds and summarise them.
+  --jobs N                 Batch worker threads (default: all logical CPUs).
+  --fail-fast              Stop a batch at the first failing seed.
+  --csv FILE               Write one row per seed to a CSV file.
+  --repeatable             Derive each world's entropy from its seed, so reruns
+                           and A/B comparisons see identical worlds. The game
+                           itself uses OS entropy; this does not predict it.
   --mining-dlc             Run with the Mining DLC.
   --module PATH            Add a script from another directory (repeatable).
   --no-siblings            Include only the entry and explicit modules.
   --max-simulated-ns N     Limit simulated time in nanoseconds.
-  --help                   Show this help.
+  --json                   Print the full result as JSON.
+\nAsset options:
+  --game-root PATH         Read data from this Steam installation.
+  --assets-dir PATH        Use a specific local asset bundle directory.
+\n  --help                   Show this help.
   --version                Show the version.";
 
 #[derive(Default)]
-struct AssetOptions {
+pub(crate) struct AssetOptions {
     directory: Option<PathBuf>,
     game_root: Option<PathBuf>,
 }
 
 impl AssetOptions {
-    fn assign(&mut self, flag: &str, iter: &mut Iter<'_, String>) -> Result<bool, String> {
+    pub(crate) fn assign(
+        &mut self,
+        flag: &str,
+        iter: &mut Iter<'_, String>,
+    ) -> Result<bool, String> {
         let place = match flag {
             "--assets-dir" => &mut self.directory,
             "--game-root" => &mut self.game_root,
@@ -59,7 +76,7 @@ impl AssetOptions {
         Ok(options)
     }
 
-    fn open(&self) -> Result<Bundle, String> {
+    pub(crate) fn open(&self) -> Result<Bundle, String> {
         Bundle::open(self.directory.as_deref(), self.game_root.as_deref())
     }
 }
@@ -78,6 +95,9 @@ struct Options {
     simulation: Option<PathBuf>,
     mining: bool,
     maximum: Option<i64>,
+    fail_fast: bool,
+    repeatable: bool,
+    csv: Option<PathBuf>,
 }
 
 pub(crate) fn dispatch(args: &[String]) -> ExitCode {
@@ -91,21 +111,22 @@ pub(crate) fn dispatch(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args == ["--version"] {
-        println!("tfwr-engine {}", env!("CARGO_PKG_VERSION"));
+        println!("tfwr-sim {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     let result = match args[0].as_str() {
         "extract" => extract_command(&args[1..]),
+        "ui" => crate::ui::command(&args[1..]),
         "list" => list_command(&args[1..]),
         _ => Options::parse(args).and_then(Options::execute),
     };
     result.unwrap_or_else(|error| {
-        eprintln!("tfwr-engine: {error}");
+        eprintln!("tfwr-sim: {error}");
         ExitCode::FAILURE
     })
 }
 
-fn argument<'a>(flag: &str, iter: &mut Iter<'a, String>) -> Result<&'a str, String> {
+pub(crate) fn argument<'a>(flag: &str, iter: &mut Iter<'a, String>) -> Result<&'a str, String> {
     iter.next()
         .map(String::as_str)
         .ok_or_else(|| format!("{flag} requires a value"))
@@ -130,6 +151,9 @@ impl Options {
                 "--json" => result.json = true,
                 "--no-siblings" => result.no_siblings = true,
                 "--mining-dlc" => result.mining = true,
+                "--fail-fast" => result.fail_fast = true,
+                "--repeatable" => result.repeatable = true,
+                "--csv" => result.csv = Some(argument(flag, &mut iter)?.into()),
                 "--module" => result.modules.push(argument(flag, &mut iter)?.into()),
                 "--simulation" => result.simulation = Some(argument(flag, &mut iter)?.into()),
                 "--leaderboard" => result.leaderboard = Some(argument(flag, &mut iter)?.into()),
@@ -150,7 +174,7 @@ impl Options {
             }
         }
         if result.entry.is_none() {
-            return Err("pass a script file, for example tfwr-engine examples/hello.py".into());
+            return Err("pass a script file, for example tfwr-sim examples/hello.py".into());
         }
         if result.leaderboard.is_some() && result.simulation.is_some() {
             return Err("choose either --simulation or --leaderboard".into());
@@ -160,18 +184,16 @@ impl Options {
             return Err("--seed and --max-simulated-ns must be nonnegative".into());
         }
         if let Some(count) = result.count
-            && (result.leaderboard.is_none()
-                || count == 0
-                || u64::from(count) + seed as u64 > (1 << 31))
+            && (count == 0 || u64::from(count) + seed as u64 > (1 << 31))
         {
-            return Err(
-                "--count requires --leaderboard and a positive seed range within int32".into(),
-            );
+            return Err("--count requires a positive seed range within int32".into());
         }
-        if let Some(jobs) = result.jobs
-            && (result.count.is_none() || jobs == 0)
-        {
-            return Err("--jobs requires --count and a positive worker count".into());
+        let batch = result.count.is_some();
+        if !batch && (result.jobs.is_some() || result.fail_fast || result.csv.is_some()) {
+            return Err("--jobs, --fail-fast and --csv require --count".into());
+        }
+        if result.jobs == Some(0) {
+            return Err("--jobs must be positive".into());
         }
         Ok(result)
     }
@@ -188,78 +210,29 @@ impl Options {
         let path = self.entry.as_deref().ok_or("pass an entry script")?;
         let entry = script_name(path)?;
         let sources = read_sources(path, &self.modules, !self.no_siblings)?;
-        let modules: Map<String, Value> = sources
-            .iter()
-            .map(|(name, text)| {
-                (
-                    name.clone(),
-                    json!({"output_sha256": digest(text.as_bytes())}),
-                )
-            })
-            .collect();
-        let mut request = json!({
-            "schema": "tfwr-rust-run-v1",
-            "mode": "normal",
-            "rng_policies": false,
-            "entry": entry,
-            "seed": self.seed.unwrap_or(1),
-            "installed_dlcs": u8::from(self.mining),
-            "compiler_manifest": {
-                "mode": "normal",
-                "entry": entry,
-                "rng_references": [],
-                "modules": modules,
+        let settings = self.simulation.as_deref().map(read_json).transpose()?;
+        build_request(
+            &RunSettings {
+                leaderboard: self.leaderboard.as_deref(),
+                simulation: settings.as_ref(),
+                seed: self.seed.unwrap_or(1),
+                mining: self.mining,
+                maximum: self.maximum,
             },
-        });
-        request["sources"] = Value::Object(
-            sources
-                .into_iter()
-                .map(|(name, text)| (name, Value::String(text)))
-                .collect(),
-        );
-        if let Some(leaderboard) = &self.leaderboard {
-            request["leaderboard"] = Value::from(leaderboard.as_str());
-        } else {
-            request["items"] = Value::Object(Map::new());
-            request["unlocks"] = Value::Array(vec![]);
-            if let Some(scenario) = &self.simulation {
-                let settings = read_json(scenario)?;
-                let fields = settings
-                    .as_object()
-                    .ok_or("simulation must be a JSON object")?;
-                for (name, value) in fields {
-                    match name.as_str() {
-                        "items" | "unlocks" | "globals" | "achievement_hats" => {
-                            request[name] = value.clone()
-                        }
-                        _ => return Err(format!("unknown simulation field {name}")),
-                    }
-                }
-            }
-        }
-        if let Some(maximum) = self.maximum {
-            request["max_simulated_ns"] = Value::from(maximum);
-        }
-        Ok(request)
+            entry,
+            sources,
+        )
     }
 
     fn execute(self) -> Result<ExitCode, String> {
         let request = serde_json::to_vec(&self.request()?).map_err(|error| error.to_string())?;
         let bundle = self.assets.open()?;
-        let report = if let Some(count) = self.count {
-            run::batch_bytes(
-                &bundle.data,
-                &bundle.binding,
-                &request,
-                count,
-                self.jobs.unwrap_or(1),
-            )
-        } else {
-            run::execute_bytes(&bundle.data, &bundle.binding, &request)
-        }?;
-        let completed = self.count.is_some()
-            || (report["status"] == "finished"
-                && (self.leaderboard.is_none() || report["goal_met"] == true));
+        if let Some(count) = self.count {
+            return self.execute_batch(&bundle, &request, count);
+        }
+        let report = run::execute_bytes(&bundle.data, &bundle.binding, &request)?;
+        let completed = report["status"] == "finished"
+            && (self.leaderboard.is_none() || report["goal_met"] == true);
         let code = if completed {
             ExitCode::SUCCESS
         } else {
@@ -271,9 +244,319 @@ impl Options {
         print_report(&report);
         Ok(code)
     }
+
+    fn execute_batch(
+        &self,
+        bundle: &Bundle,
+        request: &[u8],
+        count: u32,
+    ) -> Result<ExitCode, String> {
+        let began = Instant::now();
+        let catalogue = run::load_bundle(&bundle.data, &bundle.binding)?;
+        let prepared = match run::Prepared::prepare(catalogue, request)? {
+            run::Preparation::Ready(prepared) => prepared,
+            run::Preparation::ParseError(report) => {
+                if self.json {
+                    return Ok(crate::write_report(&report, ExitCode::FAILURE));
+                }
+                print_report(&report);
+                return Ok(ExitCode::FAILURE);
+            }
+        };
+        let leaderboard = prepared.leaderboard().is_some();
+        let first = prepared.seed();
+        let last = run::last_seed(first, count)?;
+        let workers = run::worker_count(self.jobs.unwrap_or(usize::MAX), count);
+        let entropy = if self.repeatable {
+            run::EntropyMode::Repeatable
+        } else {
+            run::EntropyMode::Native
+        };
+        let rows: Mutex<Vec<Option<Value>>> = Mutex::new(vec![None; count as usize]);
+        let done = AtomicU32::new(0);
+        let failed = AtomicU32::new(0);
+        let stop = AtomicBool::new(false);
+        let progress = std::io::stderr().is_terminal() && !self.json;
+        run::run_seeds(
+            &prepared,
+            first,
+            count,
+            workers,
+            entropy,
+            &stop,
+            |seed, row| {
+                let row = row.unwrap_or_else(|error| {
+                json!({"seed": seed, "status": "engine_error", "error": {"key": error}})
+            });
+                if !run::passed(&row, leaderboard) {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                    if self.fail_fast {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
+                rows.lock().unwrap()[(seed - first) as usize] = Some(row);
+                let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                if progress && (finished == count || finished.is_multiple_of(16)) {
+                    eprint!(
+                        "\r{finished}/{count} seeds, {} failed",
+                        failed.load(Ordering::Relaxed)
+                    );
+                }
+            },
+        );
+        if progress {
+            eprint!("\r\x1b[2K");
+        }
+        let rows: Vec<Value> = rows.into_inner().unwrap().into_iter().flatten().collect();
+        let wall = began.elapsed().as_secs_f64();
+        let summary = summarise(&rows, leaderboard);
+        if let Some(path) = &self.csv {
+            write_csv(path, &rows, leaderboard)?;
+        }
+        let all_passed = rows.len() == count as usize && summary.failed.is_empty();
+        let code = if all_passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+        if self.json {
+            let mut report = json!({
+                "schema": "tfwr-sim-batch-v1",
+                "mode": "normal",
+                "rng_policies": false,
+                "entropy": entropy.name(),
+                "entry": prepared.entry(),
+                "leaderboard": prepared.leaderboard(),
+                "first_seed": first,
+                "last_seed": last,
+                "requested": count,
+                "completed": rows.len(),
+                "passed": summary.passed.len(),
+                "failed": summary.failed.len(),
+                "workers": workers,
+                "wall_seconds": wall,
+                "runs": rows,
+            });
+            prepared.attach_provenance(&mut report)?;
+            return Ok(crate::write_report(&report, code));
+        }
+        let scenario = prepared.leaderboard().unwrap_or("simulation");
+        println!(
+            "{scenario}: {} of {count} seeds ({first}..={last}) on {workers} worker(s) in {wall:.3} s ({:.0} runs/s)",
+            rows.len(),
+            rows.len() as f64 / wall.max(1e-9)
+        );
+        print_summary(&summary, rows.len());
+        Ok(code)
+    }
 }
 
-fn script_name(path: &Path) -> Result<&str, String> {
+struct Summary<'a> {
+    passed: Vec<&'a Value>,
+    failed: Vec<&'a Value>,
+}
+
+fn summarise(rows: &[Value], leaderboard: bool) -> Summary<'_> {
+    let (passed, failed) = rows.iter().partition(|row| run::passed(row, leaderboard));
+    Summary { passed, failed }
+}
+
+fn seconds(row: &Value) -> f64 {
+    row["simulated_ns"].as_i64().unwrap_or_default() as f64 / 1e9
+}
+
+/// Linear-interpolated percentile of sorted values (`q` in 0..=1).
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    let rank = q * (sorted.len() - 1) as f64;
+    let low = rank.floor() as usize;
+    let high = rank.ceil() as usize;
+    sorted[low] + (sorted[high] - sorted[low]) * (rank - low as f64)
+}
+
+fn print_summary(summary: &Summary, total: usize) {
+    println!("  passed {} of {total}", summary.passed.len());
+    if !summary.passed.is_empty() {
+        let mut times: Vec<(f64, i64)> = summary
+            .passed
+            .iter()
+            .map(|row| (seconds(row), row["seed"].as_i64().unwrap_or_default()))
+            .collect();
+        times.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let values: Vec<f64> = times.iter().map(|(time, _)| *time).collect();
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        let deviation = (values.iter().map(|time| (time - mean).powi(2)).sum::<f64>()
+            / values.len() as f64)
+            .sqrt();
+        let (best, best_seed) = times[0];
+        let (worst, worst_seed) = times[times.len() - 1];
+        println!(
+            "  simulated time  mean {}  sd {deviation:.3} s",
+            clock(mean)
+        );
+        println!(
+            "                  p10 {}  median {}  p90 {}",
+            clock(percentile(&values, 0.1)),
+            clock(percentile(&values, 0.5)),
+            clock(percentile(&values, 0.9)),
+        );
+        println!(
+            "                  best {} (seed {best_seed})  worst {} (seed {worst_seed})",
+            clock(best),
+            clock(worst)
+        );
+    }
+    if summary.failed.is_empty() {
+        return;
+    }
+    let mut kinds: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for row in &summary.failed {
+        kinds
+            .entry(failure_reason(row))
+            .or_default()
+            .push(row["seed"].as_i64().unwrap_or_default());
+    }
+    println!("  failures:");
+    for (reason, seeds) in kinds {
+        let shown: Vec<String> = seeds.iter().take(8).map(i64::to_string).collect();
+        let more = if seeds.len() > 8 { ", ..." } else { "" };
+        println!(
+            "    {} x {reason} (seeds {}{more})",
+            seeds.len(),
+            shown.join(", ")
+        );
+    }
+}
+
+/// Formats seconds as m:ss.mmm (or s.mmm below a minute).
+fn clock(seconds: f64) -> String {
+    let millis = (seconds * 1000.0).round() as i64;
+    let (minutes, millis) = (millis / 60_000, millis % 60_000);
+    if minutes == 0 {
+        format!("{}.{:03} s", millis / 1000, millis % 1000)
+    } else {
+        format!("{minutes}:{:02}.{:03}", millis / 1000, millis % 1000)
+    }
+}
+
+pub(crate) fn failure_reason(row: &Value) -> String {
+    let status = row["status"].as_str().unwrap_or("unknown");
+    if let Some(key) = row["error"]["key"].as_str() {
+        let location = &row["error"]["location"];
+        return match (
+            location["module"].as_str(),
+            location["position"]["line"].as_u64(),
+        ) {
+            (Some(module), Some(line)) => format!("{key} at {module}.py:{line}"),
+            _ => format!("{status}: {key}"),
+        };
+    }
+    if status == "finished" {
+        if row["goal_met"] != true {
+            return "finished without reaching the goal".into();
+        }
+        return format!(
+            "finished with {} drones still running",
+            row["final_drones"].as_u64().unwrap_or_default()
+        );
+    }
+    status.replace('_', " ")
+}
+
+fn write_csv(path: &Path, rows: &[Value], leaderboard: bool) -> Result<(), String> {
+    let mut text = String::from(
+        "seed,passed,status,goal_met,simulated_seconds,simulated_ns,operations,final_drones,error\n",
+    );
+    for row in rows {
+        let error = if run::passed(row, leaderboard) {
+            String::new()
+        } else {
+            failure_reason(row).replace('"', "\"\"")
+        };
+        text.push_str(&format!(
+            "{},{},{},{},{:.9},{},{},{},\"{error}\"\n",
+            row["seed"],
+            run::passed(row, leaderboard),
+            row["status"].as_str().unwrap_or_default(),
+            row["goal_met"],
+            seconds(row),
+            row["simulated_ns"].as_i64().unwrap_or_default(),
+            row["global_operations"].as_f64().unwrap_or_default(),
+            row["final_drones"].as_u64().unwrap_or_default(),
+        ));
+    }
+    fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Scenario settings shared by the CLI and the UI.
+pub(crate) struct RunSettings<'a> {
+    pub leaderboard: Option<&'a str>,
+    pub simulation: Option<&'a Value>,
+    pub seed: i32,
+    pub mining: bool,
+    pub maximum: Option<i64>,
+}
+
+/// Builds an engine request from module sources (the entry included).
+pub(crate) fn build_request(
+    settings: &RunSettings,
+    entry: &str,
+    sources: Vec<(String, String)>,
+) -> Result<Value, String> {
+    let modules: Map<String, Value> = sources
+        .iter()
+        .map(|(name, text)| {
+            (
+                name.clone(),
+                json!({"output_sha256": digest(text.as_bytes())}),
+            )
+        })
+        .collect();
+    let mut request = json!({
+        "schema": "tfwr-rust-run-v1",
+        "mode": "normal",
+        "rng_policies": false,
+        "entry": entry,
+        "seed": settings.seed,
+        "installed_dlcs": u8::from(settings.mining),
+        "compiler_manifest": {
+            "mode": "normal",
+            "entry": entry,
+            "rng_references": [],
+            "modules": modules,
+        },
+    });
+    request["sources"] = Value::Object(
+        sources
+            .into_iter()
+            .map(|(name, text)| (name, Value::String(text)))
+            .collect(),
+    );
+    if let Some(leaderboard) = settings.leaderboard {
+        request["leaderboard"] = Value::from(leaderboard);
+    } else {
+        request["items"] = Value::Object(Map::new());
+        request["unlocks"] = Value::Array(vec![]);
+        if let Some(settings) = settings.simulation {
+            let fields = settings
+                .as_object()
+                .ok_or("simulation must be a JSON object")?;
+            for (name, value) in fields {
+                match name.as_str() {
+                    "items" | "unlocks" | "globals" | "achievement_hats" => {
+                        request[name] = value.clone()
+                    }
+                    _ => return Err(format!("unknown simulation field {name}")),
+                }
+            }
+        }
+    }
+    if let Some(maximum) = settings.maximum {
+        request["max_simulated_ns"] = Value::from(maximum);
+    }
+    Ok(request)
+}
+
+pub(crate) fn script_name(path: &Path) -> Result<&str, String> {
     let name = path
         .file_stem()
         .and_then(std::ffi::OsStr::to_str)
@@ -292,7 +575,7 @@ fn script_name(path: &Path) -> Result<&str, String> {
     Ok(name)
 }
 
-fn module_name(path: &Path) -> Result<&str, String> {
+pub(crate) fn module_name(path: &Path) -> Result<&str, String> {
     let name = script_name(path)?;
     let valid = matches!(name.as_bytes(), [first, rest @ ..]
         if (first.is_ascii_alphabetic() || *first == b'_')
@@ -306,7 +589,7 @@ fn module_name(path: &Path) -> Result<&str, String> {
     Ok(name)
 }
 
-fn read_sources(
+pub(crate) fn read_sources(
     entry: &Path,
     extras: &[PathBuf],
     siblings: bool,
@@ -379,39 +662,37 @@ fn list_command(args: &[String]) -> Result<ExitCode, String> {
     let (option, flags) = args
         .split_first()
         .ok_or("list expects leaderboards, items, or unlocks")?;
-    let (kind, key) = match option.as_str() {
-        "leaderboards" => ("LeaderboardSO", "leaderboardName"),
-        "items" => ("ItemSO", "itemName"),
-        "unlocks" => ("UnlockSO", "unlockName"),
-        _ => return Err("list expects leaderboards, items, or unlocks".into()),
-    };
     let bundle = AssetOptions::parse(flags)?.open()?;
-    let data = read_json(&bundle.data)?;
-    let rows = data["objects"]
-        .as_array()
-        .ok_or("invalid asset catalogue")?;
-    let names: BTreeSet<_> = rows
-        .iter()
-        .filter(|row| row["type"] == kind)
-        .map(|row| &row["fields"])
-        .filter(|fields| fields["enabled"] != false && fields["enabled"] != 0)
-        .filter_map(|fields| fields[key].as_str().filter(|name| !name.is_empty()))
-        .collect();
-    for name in names {
+    for name in catalogue_names(&bundle, option)? {
         println!("{name}");
     }
     Ok(ExitCode::SUCCESS)
 }
 
+/// Sorted names of enabled leaderboards, items or unlocks in a bundle.
+pub(crate) fn catalogue_names(bundle: &Bundle, option: &str) -> Result<Vec<String>, String> {
+    let (kind, key) = match option {
+        "leaderboards" => ("LeaderboardSO", "leaderboardName"),
+        "items" => ("ItemSO", "itemName"),
+        "unlocks" => ("UnlockSO", "unlockName"),
+        _ => return Err("list expects leaderboards, items, or unlocks".into()),
+    };
+    let data = read_json(&bundle.data)?;
+    let rows = data["objects"]
+        .as_array()
+        .ok_or("invalid asset catalogue")?;
+    let names: BTreeSet<String> = rows
+        .iter()
+        .filter(|row| row["type"] == kind)
+        .map(|row| &row["fields"])
+        .filter(|fields| fields["enabled"] != false && fields["enabled"] != 0)
+        .filter_map(|fields| fields[key].as_str().filter(|name| !name.is_empty()))
+        .map(str::to_owned)
+        .collect();
+    Ok(names.into_iter().collect())
+}
+
 fn print_report(report: &Value) {
-    if let Some(completed) = report["completed"].as_u64() {
-        let workers = report["workers"].as_u64().unwrap_or(1);
-        let seconds = report["wall_seconds"].as_f64().unwrap_or_default();
-        println!(
-            "Completed {completed} seeds with {workers} worker(s) in {seconds:.3} s wall time"
-        );
-        return;
-    }
     if let Some(output) = report["output"].as_array() {
         for line in output.iter().filter_map(Value::as_str) {
             println!("{line}");

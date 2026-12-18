@@ -1,9 +1,9 @@
 [package]
-name = "tfwr-engine"
+name = "tfwr-sim"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Unofficial headless runner for The Farmer Was Replaced scripts"
+description = "Fast offline simulator for The Farmer Was Replaced scripts (CLI and local web UI)"
 license = "MIT"
 publish = false
 
@@ -19,7 +19,7 @@ getrandom = "=0.3.4"
 path = "src/lib.rs"
 
 [[bin]]
-name = "tfwr-engine"
+name = "tfwr-sim"
 path = "src/main.rs"
 
 [profile.release]

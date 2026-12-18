@@ -1,4 +1,8 @@
-//! Headless preflight: exact script bytes in, logical time and diagnostics out.
+//! Headless runs: exact script bytes in, logical time and diagnostics out.
+//!
+//! A request is validated and parsed once into a [`Prepared`] run. Each seed then
+//! starts a fresh world and VM, so seeds are independent and can run on any number
+//! of worker threads.
 use crate::{
     assets::{Catalogue, SourceBinding},
     board::{Goal, RESET_UNLOCKS, RunConfig},
@@ -16,22 +20,36 @@ use std::{
     collections::BTreeMap,
     path::Path,
     sync::{
-        Arc,
-        atomic::{AtomicI64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::Instant,
 };
+
 fn digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
+
+fn engine_sha256() -> Result<String, String> {
+    static HASH: OnceLock<Result<String, String>> = OnceLock::new();
+    HASH.get_or_init(|| {
+        let path = std::env::current_exe().map_err(|error| error.to_string())?;
+        Ok(digest(
+            &std::fs::read(path).map_err(|error| error.to_string())?,
+        ))
+    })
+    .clone()
+}
+
 fn read(path: &Path) -> Result<Json, String> {
     serde_json::from_slice(&std::fs::read(path).map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())
 }
+
 fn strings(value: &Json, label: &str) -> Result<Vec<String>, String> {
     value
         .as_array()
@@ -45,6 +63,7 @@ fn strings(value: &Json, label: &str) -> Result<Vec<String>, String> {
         })
         .collect()
 }
+
 fn amount(value: &Json) -> Result<f64, String> {
     if let Some(text) = value.as_str() {
         let bits = text
@@ -60,6 +79,7 @@ fn amount(value: &Json) -> Result<f64, String> {
         value.as_f64().ok_or_else(|| "invalid numeric input".into())
     }
 }
+
 fn position(source: &[u16], start: i32, end: i32) -> Json {
     let start = (start.max(0) as usize).min(source.len());
     let end = (end.max(start as i32) as usize).min(source.len());
@@ -74,13 +94,72 @@ fn position(source: &[u16], start: i32, end: i32) -> Json {
         .map_or(source.len(), |index| index + start);
     json!({"start_utf16":start,"end_utf16":end,"line":line,"column_utf16":start-line_start+1,"source_line":String::from_utf16_lossy(&source[line_start..line_end])})
 }
+
+/// Where each seed's entropy comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EntropyMode {
+    /// Operating-system entropy, as in the game. Repeating a seed can give a
+    /// different world and time.
+    #[default]
+    Native,
+    /// A surrogate entropy stream derived from the seed. The same seed always
+    /// builds the same world, which makes A/B comparisons and engine regression
+    /// checks exact. It is not a prediction of the game's own entropy.
+    Repeatable,
+}
+
+impl EntropyMode {
+    fn entropy(self, seed: i32) -> Entropy {
+        match self {
+            Self::Native => Entropy::native(),
+            Self::Repeatable => Entropy::seeded(seed),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Repeatable => "repeatable",
+        }
+    }
+}
+
+/// Reads and verifies an extracted asset bundle.
+pub fn load_bundle(assets: &Path, binding: &Path) -> Result<Arc<Catalogue>, String> {
+    let binding = read(binding)?;
+    let binding = SourceBinding {
+        asset_sha256: binding["asset_sha256"]
+            .as_str()
+            .ok_or("missing asset hash")?
+            .into(),
+        unity_version: binding["unity_version"]
+            .as_str()
+            .ok_or("missing Unity version")?
+            .into(),
+        game_hashes: serde_json::from_value(binding["game_hashes"].clone())
+            .map_err(|error| error.to_string())?,
+    };
+    Ok(Arc::new(
+        Catalogue::load(assets, &binding).map_err(|error| error.to_string())?,
+    ))
+}
+
 pub fn execute(assets: &Path, binding: &Path, request_path: &Path) -> Result<Json, String> {
     let request = std::fs::read(request_path).map_err(|error| error.to_string())?;
     execute_bytes(assets, binding, &request)
 }
 
+/// Runs one seed. A parse error in the entry module is reported as a result.
 pub fn execute_bytes(assets: &Path, binding: &Path, request: &[u8]) -> Result<Json, String> {
-    execute_request(assets, binding, request, None)
+    let began = Instant::now();
+    let catalogue = load_bundle(assets, binding)?;
+    let prepared = match Prepared::prepare(catalogue, request)? {
+        Preparation::Ready(prepared) => prepared,
+        Preparation::ParseError(report) => return Ok(report),
+    };
+    let mut result = prepared.run_seed_since(prepared.seed, EntropyMode::Native, began)?;
+    prepared.attach_provenance(&mut result)?;
+    Ok(result)
 }
 
 pub fn batch(assets: &Path, binding: &Path, request: &Path, count: u32) -> Result<Json, String> {
@@ -98,6 +177,8 @@ pub fn batch_with_workers(
     batch_bytes(assets, binding, &request, count, workers)
 }
 
+/// Strict leaderboard batch: every seed must finish, meet the goal and end with
+/// one drone. The first failing seed aborts the batch with an error.
 pub fn batch_bytes(
     assets: &Path,
     binding: &Path,
@@ -108,244 +189,381 @@ pub fn batch_bytes(
     if count == 0 || workers == 0 {
         return Err("batch count and worker count must be positive".into());
     }
-    let available = thread::available_parallelism().map_or(1, |count| count.get());
-    let workers = workers.min(count as usize).min(available);
-    execute_request(assets, binding, request, Some((count, workers)))
-}
-
-fn execute_request(
-    assets: &Path,
-    binding: &Path,
-    request_bytes: &[u8],
-    batch: Option<(u32, usize)>,
-) -> Result<Json, String> {
     let began = Instant::now();
-    let engine_sha256 = digest(
-        &std::fs::read(std::env::current_exe().map_err(|error| error.to_string())?)
-            .map_err(|error| error.to_string())?,
-    );
-    let request: Json = serde_json::from_slice(request_bytes).map_err(|error| error.to_string())?;
-    if request["schema"] != "tfwr-rust-run-v1"
-        || request["mode"] != "normal"
-        || request["rng_policies"] != false
-    {
-        return Err("expected tfwr-rust-run-v1, normal mode, RNG policies off".into());
-    }
-    let binding = read(binding)?;
-    let binding = SourceBinding {
-        asset_sha256: binding["asset_sha256"]
-            .as_str()
-            .ok_or("missing asset hash")?
-            .into(),
-        unity_version: binding["unity_version"]
-            .as_str()
-            .ok_or("missing Unity version")?
-            .into(),
-        game_hashes: serde_json::from_value(binding["game_hashes"].clone())
-            .map_err(|error| error.to_string())?,
-    };
-    let catalogue = Arc::new(Catalogue::load(assets, &binding).map_err(|error| error.to_string())?);
-    let entry = request["entry"].as_str().ok_or("missing entry module")?;
-    let compiler = &request["compiler_manifest"];
-    if compiler["mode"] != "normal"
-        || compiler["entry"] != entry
-        || compiler["rng_references"]
-            .as_array()
-            .is_none_or(|references| !references.is_empty())
-    {
-        return Err(
-            "a matching normal-mode compiler manifest with no RNG helpers is required".into(),
-        );
-    }
-    let mut sources = BTreeMap::new();
-    let mut hashes = BTreeMap::new();
-    for (name, source) in request["sources"]
-        .as_object()
-        .ok_or("sources must map module names to emitted text")?
-    {
-        let source = source.as_str().ok_or("module source must be text")?;
-        let hash = digest(source.as_bytes());
-        if compiler["modules"][name]["output_sha256"].as_str() != Some(&hash) {
+    let catalogue = load_bundle(assets, binding)?;
+    let prepared = match Prepared::prepare(catalogue, request)? {
+        Preparation::Ready(prepared) => prepared,
+        Preparation::ParseError(report) => {
+            let error = &report["error"];
             return Err(format!(
-                "emitted source hash differs from compiler manifest: {name}"
+                "entry parse error {} at line {}",
+                error["key"], error["location"]["line"]
             ));
         }
-        hashes.insert(name.clone(), hash);
-        sources.insert(name.clone(), source.encode_utf16().collect::<Vec<_>>());
-    }
-    if sources.len()
-        != compiler["modules"]
-            .as_object()
-            .ok_or("compiler modules missing")?
-            .len()
-    {
-        return Err("compiler module set differs from supplied sources".into());
-    }
-    let sources = Arc::new(sources);
-    let source = sources.get(entry).ok_or("entry module not supplied")?;
-    let environment = Arc::new(catalogue.parser_environment());
-    let program = match parse::parse(source, &environment).and_then(|program| {
-        parse::validate(&program)?;
-        Ok(program)
-    }) {
-        Ok(program) => Arc::new(program),
-        Err(error) => {
-            if batch.is_some() {
-                return Err(format!(
-                    "entry parse error {} at {}..{}",
-                    error.key, error.start, error.end
-                ));
+    };
+    let board = prepared
+        .leaderboard()
+        .ok_or("seed batches require a leaderboard scenario")?
+        .to_owned();
+    let workers = worker_count(workers, count);
+    let first = prepared.seed;
+    let last = last_seed(first, count)?;
+    let rows = Mutex::new(vec![None; count as usize]);
+    let failure: Mutex<Option<(i32, String)>> = Mutex::new(None);
+    let stop = AtomicBool::new(false);
+    run_seeds(
+        &prepared,
+        first,
+        count,
+        workers,
+        EntropyMode::Native,
+        &stop,
+        |seed, row| {
+            let outcome = row.and_then(|row| {
+                if passed(&row, true) {
+                    Ok(row)
+                } else {
+                    Err(format!(
+                        "seed {seed} failed: {} (goal={}, drones={}, error={})",
+                        row["status"], row["goal_met"], row["final_drones"], row["error"]
+                    ))
+                }
+            });
+            match outcome {
+                Ok(row) => rows.lock().unwrap()[(seed - first) as usize] = Some(row),
+                Err(error) => {
+                    let mut failure = failure.lock().unwrap();
+                    if failure.as_ref().is_none_or(|(prior, _)| seed < *prior) {
+                        *failure = Some((seed, error));
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                }
             }
-            return Ok(
-                json!({"schema":"tfwr-rust-result-v1","status":"parse_error","error":{"key":error.key,"module":entry,"location":position(source,error.start,error.end)},"simulated_ns":0,"sources_sha256":hashes,"request_sha256":digest(request_bytes),"engine_sha256":engine_sha256,
-                "compiler_manifest":compiler,"game_sha256":binding.game_hashes,"asset_sha256":binding.asset_sha256,"mode":"normal","rng_policies":false,"standalone":true,"native_game_validation":false,"engine_parity":"development"}),
-            );
-        }
-    };
-    let seed = request["seed"]
-        .as_i64()
-        .and_then(|seed| i32::try_from(seed).ok())
-        .ok_or("seed must be an int32")?;
-    if seed < 0 {
-        return Err("preflight requires an explicit nonnegative seed".into());
+        },
+    );
+    if let Some((_, error)) = failure.into_inner().unwrap() {
+        return Err(error);
     }
-    let dlcs = match request.get("installed_dlcs") {
-        None => 0,
-        Some(value) => value
-            .as_u64()
-            .ok_or("installed_dlcs must be an unsigned integer")?,
-    };
-    if dlcs > 1 {
-        return Err("unsupported DLC mask".into());
-    }
-    let hats = if request["achievement_hats"].is_null() {
-        vec![]
-    } else {
-        strings(&request["achievement_hats"], "achievement_hats")?
-    };
-    let maximum = match request.get("max_simulated_ns") {
-        None => i64::MAX,
-        Some(value) => value
-            .as_i64()
-            .filter(|value| *value >= 0)
-            .ok_or("max_simulated_ns must be a nonnegative int64")?,
-    };
-    let board = request
-        .get("leaderboard")
-        .map(|value| value.as_str().ok_or("leaderboard must be a string"))
-        .transpose()?;
-    let config = if let Some(board) = board {
-        RunConfig::leaderboard(&catalogue, board, dlcs as u32, &hats)
-            .map_err(|error| error.to_string())?
-    } else {
-        let mut items = Stock::empty(catalogue.items.len());
-        for (name, value) in request["items"]
-            .as_object()
-            .ok_or("simulation requires an item object")?
-        {
-            items.items[catalogue.item_id(name).map_err(|error| error.to_string())?] =
-                amount(value)?;
-        }
-        let mut unlocks: Vec<String> = RESET_UNLOCKS.iter().map(|name| (*name).into()).collect();
-        unlocks.extend(strings(&request["unlocks"], "unlocks")?);
-        RunConfig::simulation(&catalogue, unlocks, items, dlcs as u32, seed, &hats)
-            .map_err(|error| error.to_string())?
-    };
-    let order = if request["workspace_order"].is_null() {
-        let mut names: Vec<_> = request["sources"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .filter(|name| name.as_str() != entry)
-            .cloned()
-            .collect();
-        names.push(entry.into());
-        names
-    } else {
-        strings(&request["workspace_order"], "workspace_order")?
-    };
-    let request_sha256 = digest(request_bytes);
-    let workspace = Vm::prepare_workspace(
-        &sources,
-        order,
-        request["workspace_processors"].as_u64().unwrap_or(16) as usize,
-    )
-    .map_err(|error| format!("workspace: {error:?}"))?;
-    let prepared = PreparedRun {
-        catalogue,
-        sources,
-        environment,
-        program,
-        workspace,
-        config,
-        request: &request,
-        entry,
-        maximum: Duration(maximum),
-    };
-    let mut result = if let Some((count, workers)) = batch {
-        if board.is_none() {
-            return Err("seed batches require a leaderboard scenario".into());
-        }
-        let last_seed = seed
-            .checked_add(i32::try_from(count - 1).map_err(|_| "batch exceeds int32 seeds")?)
-            .ok_or("batch exceeds int32 seeds")?;
-        let runs = seed_rows(seed, last_seed, workers, |current| {
-            prepared.checked_seed(current)
-        })?;
-        json!({
-            "schema": "tfwr-rust-batch-v1",
-            "mode": "normal",
-            "rng_policies": false,
-            "entry": entry,
-            "leaderboard": board,
-            "first_seed": seed,
-            "last_seed": last_seed,
-            "completed": runs.len(),
-            "workers": workers,
-            "runs": runs,
-            "wall_seconds": began.elapsed().as_secs_f64(),
-        })
-    } else {
-        prepared.run_seed(seed, began)?
-    };
-    result["sources_sha256"] = json!(hashes);
-    result["compiler_manifest"] = compiler.clone();
-    result["request_sha256"] = json!(request_sha256);
-    result["engine_sha256"] = json!(engine_sha256);
-    result["game_sha256"] = json!(binding.game_hashes);
-    result["asset_sha256"] = json!(binding.asset_sha256);
-    result["standalone"] = json!(true);
-    result["native_game_validation"] = json!(false);
-    result["engine_parity"] = json!("development");
+    let runs: Vec<Json> = rows.into_inner().unwrap().into_iter().flatten().collect();
+    let mut result = json!({
+        "schema": "tfwr-rust-batch-v1",
+        "mode": "normal",
+        "rng_policies": false,
+        "entry": prepared.entry,
+        "leaderboard": board,
+        "first_seed": first,
+        "last_seed": last,
+        "completed": runs.len(),
+        "workers": workers,
+        "runs": runs,
+        "wall_seconds": began.elapsed().as_secs_f64(),
+    });
+    prepared.attach_provenance(&mut result)?;
     Ok(result)
 }
 
-struct PreparedRun<'a> {
+/// Clamps a requested worker count to the batch size and available CPUs.
+pub fn worker_count(requested: usize, count: u32) -> usize {
+    let available = thread::available_parallelism().map_or(1, |count| count.get());
+    requested.max(1).min(count.max(1) as usize).min(available)
+}
+
+pub fn last_seed(first: i32, count: u32) -> Result<i32, String> {
+    if count == 0 {
+        return Err("seed count must be positive".into());
+    }
+    first
+        .checked_add(i32::try_from(count - 1).map_err(|_| "batch exceeds int32 seeds")?)
+        .ok_or_else(|| "batch exceeds int32 seeds".into())
+}
+
+/// True when a run finished, reached its goal (for leaderboards) and ended with
+/// one drone, i.e. it would count as a completed attempt.
+pub fn passed(row: &Json, leaderboard: bool) -> bool {
+    row["status"] == "finished"
+        && (!leaderboard || (row["goal_met"] == true && row["final_drones"] == 1))
+}
+
+/// Runs `count` consecutive seeds from `first` on up to `workers` threads.
+/// Workers take the next unstarted seed, so uneven run times stay balanced.
+/// `sink` receives every result as soon as it is ready, in completion order.
+/// Setting `stop` prevents further seeds from starting.
+pub fn run_seeds(
+    prepared: &Prepared,
+    first: i32,
+    count: u32,
+    workers: usize,
+    entropy: EntropyMode,
+    stop: &AtomicBool,
+    sink: impl Fn(i32, Result<Json, String>) + Sync,
+) {
+    schedule(first, count, workers, stop, |seed| {
+        sink(seed, prepared.run_seed(seed, entropy))
+    });
+}
+
+/// Calls `job` once per seed in `first..first + count`, handing the next
+/// unstarted seed to whichever worker is free, until done or `stop` is set.
+fn schedule(first: i32, count: u32, workers: usize, stop: &AtomicBool, job: impl Fn(i32) + Sync) {
+    let next = AtomicU64::new(0);
+    let count = u64::from(count);
+    let work = || {
+        while !stop.load(Ordering::Relaxed) {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= count {
+                break;
+            }
+            job((i64::from(first) + index as i64) as i32);
+        }
+    };
+    if workers <= 1 {
+        work();
+        return;
+    }
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(work);
+        }
+    });
+}
+
+/// Result of preparing a request.
+pub enum Preparation {
+    Ready(Box<Prepared>),
+    /// The entry module did not parse. The report has the error location.
+    ParseError(Json),
+}
+
+/// A validated request whose entry module has been parsed and whose workspace
+/// has been compiled. It can run any number of seeds concurrently.
+pub struct Prepared {
     catalogue: Arc<Catalogue>,
     sources: Arc<BTreeMap<String, Vec<u16>>>,
     environment: Arc<crate::ast::Environment>,
     program: Arc<crate::ast::Program>,
     workspace: Arc<[String]>,
     config: RunConfig,
-    request: &'a Json,
-    entry: &'a str,
+    globals: Option<serde_json::Map<String, Json>>,
+    leaderboard: Option<String>,
+    entry: String,
+    seed: i32,
     maximum: Duration,
+    hashes: BTreeMap<String, String>,
+    compiler: Json,
+    request_sha256: String,
 }
 
-impl PreparedRun<'_> {
-    fn checked_seed(&self, seed: i32) -> Result<Json, String> {
-        let row = self.run_seed(seed, Instant::now())?;
-        if row["status"] != "finished" || row["goal_met"] != true || row["final_drones"] != 1 {
-            return Err(format!(
-                "seed {seed} failed: {} (goal={}, drones={}, error={})",
-                row["status"], row["goal_met"], row["final_drones"], row["error"]
-            ));
+impl Prepared {
+    pub fn prepare(catalogue: Arc<Catalogue>, request_bytes: &[u8]) -> Result<Preparation, String> {
+        let request: Json =
+            serde_json::from_slice(request_bytes).map_err(|error| error.to_string())?;
+        if request["schema"] != "tfwr-rust-run-v1"
+            || request["mode"] != "normal"
+            || request["rng_policies"] != false
+        {
+            return Err("expected tfwr-rust-run-v1, normal mode, RNG policies off".into());
         }
-        Ok(row)
+        let entry = request["entry"].as_str().ok_or("missing entry module")?;
+        let compiler = &request["compiler_manifest"];
+        if compiler["mode"] != "normal"
+            || compiler["entry"] != entry
+            || compiler["rng_references"]
+                .as_array()
+                .is_none_or(|references| !references.is_empty())
+        {
+            return Err(
+                "a matching normal-mode compiler manifest with no RNG helpers is required".into(),
+            );
+        }
+        let mut sources = BTreeMap::new();
+        let mut hashes = BTreeMap::new();
+        for (name, source) in request["sources"]
+            .as_object()
+            .ok_or("sources must map module names to emitted text")?
+        {
+            let source = source.as_str().ok_or("module source must be text")?;
+            let hash = digest(source.as_bytes());
+            if compiler["modules"][name]["output_sha256"].as_str() != Some(&hash) {
+                return Err(format!(
+                    "emitted source hash differs from compiler manifest: {name}"
+                ));
+            }
+            hashes.insert(name.clone(), hash);
+            sources.insert(name.clone(), source.encode_utf16().collect::<Vec<_>>());
+        }
+        if sources.len()
+            != compiler["modules"]
+                .as_object()
+                .ok_or("compiler modules missing")?
+                .len()
+        {
+            return Err("compiler module set differs from supplied sources".into());
+        }
+        let request_sha256 = digest(request_bytes);
+        let sources = Arc::new(sources);
+        let source = sources.get(entry).ok_or("entry module not supplied")?;
+        let environment = Arc::new(catalogue.parser_environment());
+        let program = match parse::parse(source, &environment).and_then(|program| {
+            parse::validate(&program)?;
+            Ok(program)
+        }) {
+            Ok(program) => Arc::new(program),
+            Err(error) => {
+                let mut report = json!({
+                    "schema": "tfwr-rust-result-v1",
+                    "status": "parse_error",
+                    "error": {"key": error.key, "module": entry, "location": position(source, error.start, error.end)},
+                    "simulated_ns": 0,
+                    "mode": "normal",
+                    "rng_policies": false,
+                });
+                report["sources_sha256"] = json!(hashes);
+                report["request_sha256"] = json!(request_sha256);
+                report["engine_sha256"] = json!(engine_sha256()?);
+                report["compiler_manifest"] = compiler.clone();
+                report["game_sha256"] = json!(catalogue.binding.game_hashes);
+                report["asset_sha256"] = json!(catalogue.binding.asset_sha256);
+                report["standalone"] = json!(true);
+                report["native_game_validation"] = json!(false);
+                report["engine_parity"] = json!("development");
+                return Ok(Preparation::ParseError(report));
+            }
+        };
+        let seed = request["seed"]
+            .as_i64()
+            .and_then(|seed| i32::try_from(seed).ok())
+            .ok_or("seed must be an int32")?;
+        if seed < 0 {
+            return Err("runs require an explicit nonnegative seed".into());
+        }
+        let dlcs = match request.get("installed_dlcs") {
+            None => 0,
+            Some(value) => value
+                .as_u64()
+                .ok_or("installed_dlcs must be an unsigned integer")?,
+        };
+        if dlcs > 1 {
+            return Err("unsupported DLC mask".into());
+        }
+        let hats = if request["achievement_hats"].is_null() {
+            vec![]
+        } else {
+            strings(&request["achievement_hats"], "achievement_hats")?
+        };
+        let maximum = match request.get("max_simulated_ns") {
+            None => i64::MAX,
+            Some(value) => value
+                .as_i64()
+                .filter(|value| *value >= 0)
+                .ok_or("max_simulated_ns must be a nonnegative int64")?,
+        };
+        let leaderboard = request
+            .get("leaderboard")
+            .map(|value| value.as_str().ok_or("leaderboard must be a string"))
+            .transpose()?
+            .map(str::to_owned);
+        let config = if let Some(board) = &leaderboard {
+            RunConfig::leaderboard(&catalogue, board, dlcs as u32, &hats)
+                .map_err(|error| error.to_string())?
+        } else {
+            let mut items = Stock::empty(catalogue.items.len());
+            for (name, value) in request["items"]
+                .as_object()
+                .ok_or("simulation requires an item object")?
+            {
+                items.items[catalogue.item_id(name).map_err(|error| error.to_string())?] =
+                    amount(value)?;
+            }
+            let mut unlocks: Vec<String> =
+                RESET_UNLOCKS.iter().map(|name| (*name).into()).collect();
+            unlocks.extend(strings(&request["unlocks"], "unlocks")?);
+            RunConfig::simulation(&catalogue, unlocks, items, dlcs as u32, seed, &hats)
+                .map_err(|error| error.to_string())?
+        };
+        let order = if request["workspace_order"].is_null() {
+            let mut names: Vec<_> = request["sources"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|name| name.as_str() != entry)
+                .cloned()
+                .collect();
+            names.push(entry.into());
+            names
+        } else {
+            strings(&request["workspace_order"], "workspace_order")?
+        };
+        let workspace = Vm::prepare_workspace(
+            &sources,
+            order,
+            request["workspace_processors"].as_u64().unwrap_or(16) as usize,
+        )
+        .map_err(|error| format!("workspace: {error:?}"))?;
+        let globals = match request.get("globals") {
+            None | Some(Json::Null) => None,
+            Some(globals) => Some(
+                globals
+                    .as_object()
+                    .ok_or("globals must be an object")?
+                    .clone(),
+            ),
+        };
+        Ok(Preparation::Ready(Box::new(Self {
+            catalogue,
+            sources,
+            environment,
+            program,
+            workspace,
+            config,
+            globals,
+            leaderboard,
+            entry: entry.to_owned(),
+            seed,
+            maximum: Duration(maximum),
+            hashes,
+            compiler: compiler.clone(),
+            request_sha256,
+        })))
     }
 
-    fn run_seed(&self, seed: i32, started: Instant) -> Result<Json, String> {
-        let mut factory = StreamFactory::new(Entropy::native());
+    pub fn leaderboard(&self) -> Option<&str> {
+        self.leaderboard.as_deref()
+    }
+
+    pub fn entry(&self) -> &str {
+        &self.entry
+    }
+
+    /// The seed named in the request.
+    pub fn seed(&self) -> i32 {
+        self.seed
+    }
+
+    pub fn run_seed(&self, seed: i32, entropy: EntropyMode) -> Result<Json, String> {
+        self.run_seed_since(seed, entropy, Instant::now())
+    }
+
+    /// Adds source, request, engine and game hashes to a report.
+    pub fn attach_provenance(&self, result: &mut Json) -> Result<(), String> {
+        result["sources_sha256"] = json!(self.hashes);
+        result["compiler_manifest"] = self.compiler.clone();
+        result["request_sha256"] = json!(self.request_sha256);
+        result["engine_sha256"] = json!(engine_sha256()?);
+        result["game_sha256"] = json!(self.catalogue.binding.game_hashes);
+        result["asset_sha256"] = json!(self.catalogue.binding.asset_sha256);
+        result["standalone"] = json!(true);
+        result["native_game_validation"] = json!(false);
+        result["engine_parity"] = json!("development");
+        Ok(())
+    }
+
+    fn run_seed_since(
+        &self,
+        seed: i32,
+        entropy: EntropyMode,
+        started: Instant,
+    ) -> Result<Json, String> {
+        let mut factory = StreamFactory::new(entropy.entropy(seed));
         let world = self
             .config
             .create_world_for_seed(
@@ -359,8 +577,8 @@ impl PreparedRun<'_> {
         let mut vm =
             Vm::with_shared_environment(Arc::clone(&self.sources), Arc::clone(&self.environment));
         vm.use_prepared_workspace(Arc::clone(&self.workspace));
-        vm.insert_shared_program(self.entry, Arc::clone(&self.program));
-        let mut execution = Execution::new(world, vm, self.entry)?;
+        vm.insert_shared_program(&self.entry, Arc::clone(&self.program));
+        let mut execution = Execution::new(world, vm, &self.entry)?;
         let mut host = Services::new(
             Arc::clone(&self.catalogue),
             Box::new(OriginalCollation {
@@ -368,8 +586,7 @@ impl PreparedRun<'_> {
             }),
             Box::new(OriginalFormat),
         );
-        if let Some(globals) = self.request.get("globals") {
-            let globals = globals.as_object().ok_or("globals must be an object")?;
+        if let Some(globals) = &self.globals {
             let main = execution.states[0].as_mut().unwrap();
             execution
                 .vm
@@ -385,6 +602,7 @@ impl PreparedRun<'_> {
                 break progress;
             }
         };
+        let execution_wall = initialized.elapsed().as_secs_f64();
         let status = match progress {
             Progress::Finished => "finished",
             Progress::Goal => "simulation_limit",
@@ -413,9 +631,10 @@ impl PreparedRun<'_> {
             "error": failure(&execution),
             "mode": "normal",
             "rng_policies": false,
+            "entropy": entropy.name(),
             "entry": self.entry,
             "seed": seed,
-            "leaderboard": self.request["leaderboard"],
+            "leaderboard": self.leaderboard,
             "simulated_ns": execution.world.clock.now.0,
             "simulated_seconds": execution.world.clock.now.seconds(),
             "global_operations": execution.global_ops,
@@ -433,7 +652,7 @@ impl PreparedRun<'_> {
             "events": events,
             "timing": {
                 "initialization_wall_seconds": (initialized - started).as_secs_f64(),
-                "execution_wall_seconds": initialized.elapsed().as_secs_f64(),
+                "execution_wall_seconds": execution_wall,
             },
             "final_drones": execution.world.drones.iter().flatten().count(),
         }))
@@ -479,80 +698,40 @@ fn failure(execution: &Execution) -> Json {
     json!({"key": error.key, "drone": error.drone, "location": location, "stack": stack})
 }
 
-fn seed_rows<T: Send>(
-    first: i32,
-    last: i32,
-    workers: usize,
-    run: impl Fn(i32) -> Result<T, String> + Sync,
-) -> Result<Vec<T>, String> {
-    if workers == 1 {
-        return (first..=last).map(run).collect();
-    }
-
-    let first = i64::from(first);
-    let end = i64::from(last) + 1;
-    let cutoff = AtomicI64::new(end);
-    let count = end - first;
-    let workers = workers as i64;
-    thread::scope(|scope| {
-        let mut tasks = Vec::new();
-        for worker in 0..workers {
-            let start = first + count * worker / workers;
-            let end = first + count * (worker + 1) / workers;
-            let cutoff = &cutoff;
-            let run = &run;
-            let task = thread::Builder::new()
-                .spawn_scoped(scope, move || {
-                    let mut rows = Vec::new();
-                    for seed in start..end {
-                        if seed >= cutoff.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        match run(seed as i32) {
-                            Ok(row) => rows.push(row),
-                            Err(error) => {
-                                cutoff.fetch_min(seed, Ordering::Relaxed);
-                                return Err(error);
-                            }
-                        }
-                    }
-                    Ok(rows)
-                })
-                .map_err(|error| {
-                    cutoff.store(first, Ordering::Relaxed);
-                    format!("starting a seed worker: {error}")
-                })?;
-            tasks.push(task);
-        }
-        let mut rows = Vec::new();
-        for task in tasks {
-            rows.extend(task.join().map_err(|_| "seed worker panicked")??);
-        }
-        Ok(rows)
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use super::seed_rows;
+    use super::{last_seed, schedule};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     #[test]
-    fn parallel_batches_keep_seed_order_and_int32_endpoint() {
+    fn schedule_runs_every_seed_once_up_to_the_int32_endpoint() {
         let start = i32::MAX - 9;
-        let serial = seed_rows(start, i32::MAX, 1, Ok).unwrap();
-        assert_eq!(seed_rows(start, i32::MAX, 4, Ok).unwrap(), serial);
-        assert_eq!(serial.len(), 10);
+        for workers in [1, 4] {
+            let seen = Mutex::new(vec![]);
+            schedule(start, 10, workers, &AtomicBool::new(false), |seed| {
+                seen.lock().unwrap().push(seed)
+            });
+            let mut seen = seen.into_inner().unwrap();
+            seen.sort();
+            assert_eq!(seen, (start..=i32::MAX).collect::<Vec<_>>());
+        }
+        assert_eq!(last_seed(start, 10).unwrap(), i32::MAX);
+        assert!(last_seed(start, 11).is_err());
     }
 
     #[test]
-    fn parallel_batches_return_the_first_failed_seed() {
-        let result = seed_rows(1, 12, 3, |seed| {
-            if seed == 3 || seed == 6 {
-                Err(format!("seed {seed}"))
-            } else {
-                Ok(seed)
+    fn schedule_stops_starting_seeds_after_stop() {
+        let stop = AtomicBool::new(false);
+        let seen = Mutex::new(vec![]);
+        schedule(1, 100, 1, &stop, |seed| {
+            seen.lock().unwrap().push(seed);
+            if seed == 3 {
+                stop.store(true, Ordering::Relaxed);
             }
         });
-        assert_eq!(result.unwrap_err(), "seed 3");
+        assert_eq!(seen.into_inner().unwrap(), vec![1, 2, 3]);
     }
 }

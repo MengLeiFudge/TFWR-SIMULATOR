@@ -1,4 +1,4 @@
-use tfwr_engine::{opensimplex::OpenSimplexNoise, verify_noise};
+use tfwr_sim::{opensimplex::OpenSimplexNoise, verify_noise};
 #[test]
 fn original_noise_boundaries() {
     let n = OpenSimplexNoise::new(0);

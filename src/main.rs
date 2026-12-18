@@ -7,6 +7,7 @@ use std::{
 
 mod cli;
 mod extract;
+mod ui;
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -21,7 +22,7 @@ fn main() -> ExitCode {
                     }
                     _ => return Err("expected optional --jobs N".into()),
                 };
-                tfwr_engine::run::batch_with_workers(
+                tfwr_sim::run::batch_with_workers(
                     assets.as_ref(),
                     binding.as_ref(),
                     request.as_ref(),
@@ -38,11 +39,8 @@ fn main() -> ExitCode {
             }
         }
         [command, assets, binding, fixture] if command == "benchmark-runtime" => {
-            match tfwr_engine::benchmark::execute(
-                assets.as_ref(),
-                binding.as_ref(),
-                fixture.as_ref(),
-            ) {
+            match tfwr_sim::benchmark::execute(assets.as_ref(), binding.as_ref(), fixture.as_ref())
+            {
                 Ok(result) => write_report(&result, ExitCode::SUCCESS),
                 Err(error) => {
                     eprintln!("{error}");
@@ -51,7 +49,7 @@ fn main() -> ExitCode {
             }
         }
         [command, assets, binding, request] if command == "run" => {
-            match tfwr_engine::run::execute(assets.as_ref(), binding.as_ref(), request.as_ref()) {
+            match tfwr_sim::run::execute(assets.as_ref(), binding.as_ref(), request.as_ref()) {
                 Ok(result) => {
                     let code = if result["status"] == "finished" {
                         ExitCode::SUCCESS
@@ -67,7 +65,7 @@ fn main() -> ExitCode {
             }
         }
         [command, assets, binding, fixture, reference] if command == "verify-runtime" => {
-            match tfwr_engine::verify_runtime::verify(
+            match tfwr_sim::verify_runtime::verify(
                 assets.as_ref(),
                 binding.as_ref(),
                 fixture.as_ref(),
@@ -102,19 +100,17 @@ fn main() -> ExitCode {
             let result = File::open(path)
                 .map_err(|e| e.to_string())
                 .and_then(|file| match command.as_str() {
-                    "verify" => tfwr_engine::verify::verify(BufReader::new(file)),
-                    "verify-lexer" => tfwr_engine::verify_lexer::verify(BufReader::new(file)),
-                    "verify-parser" => tfwr_engine::verify_parser::verify(BufReader::new(file)),
-                    "verify-streams" => tfwr_engine::verify_streams::verify(BufReader::new(file)),
-                    "verify-values" => tfwr_engine::value::verify::verify(BufReader::new(file)),
-                    "verify-math" => tfwr_engine::verify_math::verify(BufReader::new(file)),
-                    "verify-noise" => tfwr_engine::verify_noise::verify(BufReader::new(file)),
-                    "verify-case" => tfwr_engine::verify_case::verify(BufReader::new(file)),
-                    "verify-format" => tfwr_engine::verify_format::verify(BufReader::new(file)),
-                    "verify-collation" => {
-                        tfwr_engine::verify_collation::verify(BufReader::new(file))
-                    }
-                    _ => tfwr_engine::verify_vm::verify(BufReader::new(file)),
+                    "verify" => tfwr_sim::verify::verify(BufReader::new(file)),
+                    "verify-lexer" => tfwr_sim::verify_lexer::verify(BufReader::new(file)),
+                    "verify-parser" => tfwr_sim::verify_parser::verify(BufReader::new(file)),
+                    "verify-streams" => tfwr_sim::verify_streams::verify(BufReader::new(file)),
+                    "verify-values" => tfwr_sim::value::verify::verify(BufReader::new(file)),
+                    "verify-math" => tfwr_sim::verify_math::verify(BufReader::new(file)),
+                    "verify-noise" => tfwr_sim::verify_noise::verify(BufReader::new(file)),
+                    "verify-case" => tfwr_sim::verify_case::verify(BufReader::new(file)),
+                    "verify-format" => tfwr_sim::verify_format::verify(BufReader::new(file)),
+                    "verify-collation" => tfwr_sim::verify_collation::verify(BufReader::new(file)),
+                    _ => tfwr_sim::verify_vm::verify(BufReader::new(file)),
                 });
             match result {
                 Ok(result) => {

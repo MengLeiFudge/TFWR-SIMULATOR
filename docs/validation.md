@@ -43,7 +43,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets --all-features
 ```
 
-Use `tfwr-engine extract --assets-dir .tfwr` to prepare the local integration tests.
+Use `tfwr-sim extract --assets-dir .tfwr` to prepare the local integration tests.
 
 ```sh
 TFWR_LIVE_ASSETS="$PWD/.tfwr" cargo test --locked --all-features --lib runtime::phases::tests -- --ignored
@@ -53,7 +53,7 @@ TFWR_LIVE_ASSETS="$PWD/.tfwr" cargo test --locked --all-features --test live -- 
 The differential CLI accepts a locally captured vanilla fixture and trace.
 
 ```sh
-tfwr-engine verify-runtime .tfwr/data.json .tfwr/binding.json fixture.json vanilla-trace.json
+tfwr-sim verify-runtime .tfwr/data.json .tfwr/binding.json fixture.json vanilla-trace.json
 ```
 
 The original captured traces and game files stay outside Git. The tracked tests run without those files. The full vanilla fixture check requires an existing local corpus and matching game build.

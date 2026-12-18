@@ -1,4 +1,4 @@
-use tfwr_engine::{exact_math, verify_math};
+use tfwr_sim::{exact_math, verify_math};
 #[test]
 fn math_known_boundaries() {
     assert_eq!(exact_math::pow(0.7, 395.0).to_bits(), 0x333aca1dde1859a3);

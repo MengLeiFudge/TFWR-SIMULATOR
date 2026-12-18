@@ -2,7 +2,7 @@
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
-use tfwr_engine::{
+use tfwr_sim::{
     live::{LiveConfig, LiveGame, Scenario, Status},
     run,
 };
@@ -18,7 +18,7 @@ mod child_simulation {
     use super::*;
 
     fn ordinary(parent: &str, child: &str) -> LiveGame {
-        let mut unlocks: Vec<_> = tfwr_engine::board::RESET_UNLOCKS
+        let mut unlocks: Vec<_> = tfwr_sim::board::RESET_UNLOCKS
             .iter()
             .map(|n| n.to_string())
             .collect();

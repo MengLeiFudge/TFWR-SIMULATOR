@@ -1,4 +1,4 @@
-use tfwr_engine::{case::Culture, collation, verify_collation};
+use tfwr_sim::{case::Culture, collation, verify_collation};
 #[test]
 fn original_cultural_boundaries() {
     assert_eq!(collation::compare("a", "A", Culture::EnGb), -1);

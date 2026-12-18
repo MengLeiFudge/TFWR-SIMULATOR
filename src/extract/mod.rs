@@ -7,7 +7,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
-use tfwr_engine::assets::{Catalogue, SourceBinding};
+use tfwr_sim::assets::{Catalogue, SourceBinding};
 
 mod layout;
 
@@ -72,12 +72,12 @@ fn default_bundle_dir() -> PathBuf {
     if cfg!(windows)
         && let Some(local) = env::var_os("LOCALAPPDATA")
     {
-        return PathBuf::from(local).join("TFWR-RUST");
+        return PathBuf::from(local).join("TFWR-SIMULATOR");
     }
     if let Some(cache) = env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
-        PathBuf::from(cache).join("tfwr-rust")
+        PathBuf::from(cache).join("tfwr-simulator")
     } else if let Some(home) = env::var_os("HOME") {
-        PathBuf::from(home).join(".cache/tfwr-rust")
+        PathBuf::from(home).join(".cache/tfwr-simulator")
     } else {
         project
     }
