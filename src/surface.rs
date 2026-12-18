@@ -266,6 +266,8 @@ pub struct World {
     maze_treasure: Option<(Position, i32, Position)>,
     maze_scratch: MazeScratch,
     ids: CachedIds,
+    /// The ground maze cells and regrowth set most often.
+    pub(crate) grassland: Option<Arc<crate::assets::GroundDef>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -3397,6 +3399,7 @@ impl World {
         let mut clock = Clock::new();
         clock.schedule(Event::WaterDecay, Duration::from_seconds(0.1));
         let eid = |name: &str| catalogue.entities.get(name).map_or(0, |d| d.id as u16);
+        let grassland = catalogue.grounds.get("grassland").cloned();
         let ids = CachedIds {
             grass: eid("grass"),
             bush: eid("bush"),
@@ -3481,6 +3484,7 @@ impl World {
             maze_treasure: None,
             maze_scratch: MazeScratch::default(),
             ids,
+            grassland,
         };
         world.underground.generation = crate::underground::generate::Generation {
             enabled: config.fully_generate_underground,

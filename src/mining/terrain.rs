@@ -134,11 +134,14 @@ impl World {
                 && existing.managed_variant == 0
                 && existing.variant == crate::underground::Variant::Original
             {
-                let def = self
-                    .catalogue
-                    .grounds
-                    .get(name)
-                    .ok_or_else(|| Error(format!("unknown_ground:{name}")))?;
+                let def = match &self.grassland {
+                    Some(def) if name == "grassland" => def,
+                    _ => self
+                        .catalogue
+                        .grounds
+                        .get(name)
+                        .ok_or_else(|| Error(format!("unknown_ground:{name}")))?,
+                };
                 if existing.hardness == def.max_hardness
                     && existing.stability == def.stability
                     && def.record.kind != "MushroomGroundSO"
@@ -154,7 +157,10 @@ impl World {
                 }
             }
         }
-        let mut ground = Ground::named(&self.catalogue, name)?;
+        let mut ground = match &self.grassland {
+            Some(def) if name == "grassland" => Ground::new(def),
+            _ => Ground::named(&self.catalogue, name)?,
+        };
         if let Some(hardness) = hardness {
             ground.hardness = hardness;
         }
