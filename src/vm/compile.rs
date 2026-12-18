@@ -428,8 +428,8 @@ pub(super) struct LoopRange {
 /// Compiled code shared by every instance of one parsed program.
 pub(super) struct Compiled {
     pub observed: bool,
-    functions: HashMap<Id, FunctionEntry>,
-    pub roots: std::cell::RefCell<HashMap<u32, Rc<Unit>>>,
+    functions: crate::fxhash::FxHashMap<Id, FunctionEntry>,
+    pub roots: std::cell::RefCell<crate::fxhash::FxHashMap<u32, Rc<Unit>>>,
     pub sequence_slots: Vec<u32>,
     pub cache_slots: u32,
     pub literal_slots: Vec<u32>,
@@ -514,14 +514,14 @@ pub(super) fn compile(
     }
     let mut compiled = Compiled {
         observed,
-        functions: HashMap::new(),
+        functions: Default::default(),
         roots: Default::default(),
         sequence_slots,
         cache_slots: cache,
         literal_slots,
         literal_count: literals,
     };
-    let mut functions = HashMap::new();
+    let mut functions = crate::fxhash::FxHashMap::default();
     collect_functions(
         program,
         program.root,
@@ -540,7 +540,7 @@ fn collect_functions(
     node: Id,
     scopes: &mut Vec<Id>,
     compiled: &Compiled,
-    output: &mut HashMap<Id, FunctionEntry>,
+    output: &mut crate::fxhash::FxHashMap<Id, FunctionEntry>,
     heap: &mut Heap,
     defer_functions: bool,
 ) {

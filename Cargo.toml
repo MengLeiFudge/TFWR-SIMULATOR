@@ -14,6 +14,7 @@ ordinary-farm = []
 serde_json = { version = "=1.0.151", features = ["arbitrary_precision", "preserve_order"] }
 sha2 = "=0.11.0"
 getrandom = "=0.3.4"
+mimalloc = { version = "=0.1.52", default-features = false }
 
 [lib]
 path = "src/lib.rs"
