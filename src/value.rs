@@ -156,8 +156,8 @@ pub struct DroneHandle {
 }
 
 #[derive(Clone, Debug)]
+/// A namespace field. Its name is the interned symbol: `Heap::symbol_name`.
 pub struct Binding {
-    pub name: String,
     pub symbol: u32,
     pub value: Value,
     pub is_static: bool,
@@ -337,7 +337,7 @@ impl Heap {
             fields: store
                 .fields
                 .iter()
-                .map(|b| (b.name.clone(), b.value, b.is_static))
+                .map(|b| (self.symbol_name(b.symbol).to_owned(), b.value, b.is_static))
                 .collect(),
         })
     }
@@ -361,7 +361,6 @@ impl Heap {
             let symbol = self.symbol(&name);
             store.index.insert(symbol, store.fields.len());
             store.fields.push(Binding {
-                name,
                 symbol,
                 value,
                 is_static,
@@ -496,7 +495,7 @@ mod native_hash_tests {
         let state = heap.namespace_snapshot_v1(store).unwrap();
         assert_eq!(state.version, 39);
         assert_eq!(heap.store_get(store, "self"), Some((module, true)));
-        assert_eq!(heap.store(store).fields[1].name, "last");
+        assert_eq!(heap.symbol_name(heap.store(store).fields[1].symbol), "last");
         let mut bad = state.clone();
         bad.fields.push(bad.fields[0].clone());
         assert!(heap.import_namespace_v1(store, bad).is_err());
@@ -571,7 +570,10 @@ pub struct Heap {
 /// Interned namespace names. Numbers are internal keys only: namespaces keep
 /// fields in insertion order and no number is ever observable by a script.
 #[derive(Default, Debug)]
-pub struct Symbols(HashMap<String, u32, std::hash::BuildHasherDefault<names::NameHasher>>);
+pub struct Symbols {
+    numbers: HashMap<String, u32, std::hash::BuildHasherDefault<names::NameHasher>>,
+    names: Vec<Box<str>>,
+}
 
 pub enum Utf16<'a> {
     Unit([u16; 1]),
@@ -694,12 +696,17 @@ impl Heap {
     }
     /// Namespace names are interned once; lookups then hash only a number.
     pub fn symbol(&mut self, name: &str) -> u32 {
-        if let Some(symbol) = self.symbols.0.get(name) {
+        if let Some(symbol) = self.symbols.numbers.get(name) {
             return *symbol;
         }
-        let symbol = self.symbols.0.len() as u32;
-        self.symbols.0.insert(name.to_owned(), symbol);
+        let symbol = self.symbols.names.len() as u32;
+        self.symbols.numbers.insert(name.to_owned(), symbol);
+        self.symbols.names.push(name.into());
         symbol
+    }
+    /// The name a symbol was interned from.
+    pub fn symbol_name(&self, symbol: u32) -> &str {
+        &self.symbols.names[symbol as usize]
     }
     /// Hands the interner on, e.g. to the next run on this thread.
     pub fn take_symbols(&mut self) -> Symbols {
@@ -707,14 +714,14 @@ impl Heap {
     }
     /// Adopts an earlier interner. Refused once this heap has interned names.
     pub fn adopt_symbols(&mut self, symbols: Symbols) -> bool {
-        if !self.symbols.0.is_empty() {
+        if !self.symbols.names.is_empty() {
             return false;
         }
         self.symbols = symbols;
         true
     }
     pub fn store_get(&self, id: StoreId, name: &str) -> Option<(Value, bool)> {
-        self.store_get_symbol(id, *self.symbols.0.get(name)?)
+        self.store_get_symbol(id, *self.symbols.numbers.get(name)?)
     }
     #[inline]
     pub fn store_get_symbol(&self, id: StoreId, symbol: u32) -> Option<(Value, bool)> {
@@ -726,12 +733,12 @@ impl Heap {
     }
     pub fn store_set(&mut self, id: StoreId, name: String, value: Value, is_static: bool) {
         let symbol = self.symbol(&name);
-        self.store_set_symbol(id, symbol, &name, value, is_static);
+        self.store_set_symbol(id, symbol, value, is_static);
     }
     /// Assign an AST-owned name without allocating it on the usual update path.
     pub fn store_set_ref(&mut self, id: StoreId, name: &str, value: Value, is_static: bool) {
         let symbol = self.symbol(name);
-        self.store_set_symbol(id, symbol, name, value, is_static);
+        self.store_set_symbol(id, symbol, value, is_static);
     }
     /// Field position of a symbol. Copies keep field order, so a position
     /// learned from one namespace usually holds for its copies as well.
@@ -759,14 +766,7 @@ impl Heap {
         binding.value = value;
         binding.is_static = is_static;
     }
-    pub fn store_set_symbol(
-        &mut self,
-        id: StoreId,
-        symbol: u32,
-        name: &str,
-        value: Value,
-        is_static: bool,
-    ) {
+    pub fn store_set_symbol(&mut self, id: StoreId, symbol: u32, value: Value, is_static: bool) {
         let store = self.stores[id.0 as usize].as_mut().expect("live namespace");
         store.version = store.version.wrapping_add(1);
         if let Some(index) = store.index.get(&symbol).copied() {
@@ -776,7 +776,6 @@ impl Heap {
             let index = store.fields.len();
             store.index.insert(symbol, index);
             store.fields.push(Binding {
-                name: name.to_owned(),
                 symbol,
                 value,
                 is_static,

@@ -1087,13 +1087,7 @@ impl Vm {
                     hint.set(position as u32);
                     self.heap.store_update(fields, position, value, is_static);
                 } else {
-                    self.heap.store_set_symbol(
-                        fields,
-                        symbol,
-                        &unit.texts[text as usize],
-                        value,
-                        is_static,
-                    );
+                    self.heap.store_set_symbol(fields, symbol, value, is_static);
                 }
                 return;
             }

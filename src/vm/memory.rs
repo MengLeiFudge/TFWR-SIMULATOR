@@ -184,7 +184,7 @@ impl ScopeCloner for ScopeCopies<'_> {
         } else {
             for binding in heap.store(source.fields).fields.clone() {
                 let value = heap.deep_copy_with(binding.value, copies, self)?;
-                heap.store_set(fields, binding.name, value, binding.is_static);
+                heap.store_set_symbol(fields, binding.symbol, value, binding.is_static);
             }
         }
         Ok(target)

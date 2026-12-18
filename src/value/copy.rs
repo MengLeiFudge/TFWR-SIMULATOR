@@ -47,7 +47,7 @@ impl Heap {
         let fields = self.store(store).fields.clone();
         for binding in fields {
             let value = self.deep_copy_with(binding.value, copies, scopes)?;
-            self.store_set(target, binding.name, value, binding.is_static);
+            self.store_set_symbol(target, binding.symbol, value, binding.is_static);
         }
         Ok(target)
     }
@@ -133,7 +133,7 @@ impl Heap {
                 if existing.is_none() {
                     for binding in self.store(source).fields.clone() {
                         let value = self.deep_copy_with(binding.value, copies, scopes)?;
-                        self.store_set(fields, binding.name, value, binding.is_static);
+                        self.store_set_symbol(fields, binding.symbol, value, binding.is_static);
                     }
                 }
                 return Ok(target);

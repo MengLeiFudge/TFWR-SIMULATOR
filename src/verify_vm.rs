@@ -183,10 +183,12 @@ pub fn verify(reader: impl BufRead) -> Result<Verification, String> {
                         .store(globals)
                         .fields
                         .iter()
-                        .filter(|binding| variables.contains(&binding.name))
+                        .filter(|binding| {
+                            variables.contains(machine.heap.symbol_name(binding.symbol))
+                        })
                         .map(|binding| {
                             Ok((
-                                binding.name.clone(),
+                                machine.heap.symbol_name(binding.symbol).to_owned(),
                                 binding.is_static,
                                 machine
                                     .heap

@@ -177,6 +177,55 @@ impl Heap {
         }
         Ok(None)
     }
+    /// `container[key]` read with one key, for the common successful cases:
+    /// a present dict key, or an in-range number on a list or tuple. Returns
+    /// the value and its step count exactly as `index` would. Anything else,
+    /// including every error, returns `None` so `index` runs and reports it.
+    pub fn subscript(&self, container: Value, key: Value) -> Option<(Value, i32)> {
+        match self.get(container)? {
+            Object::Dict(table) => {
+                if matches!(key, Value::Null) || table.buckets.is_empty() {
+                    return None;
+                }
+                if matches!(
+                    self.get(key),
+                    Some(Object::List(_) | Object::Dict(_) | Object::Set(_) | Object::Module(_))
+                ) {
+                    return None;
+                }
+                let hash = self.hash(key).ok()? & i32::MAX;
+                let mut slot = table.buckets[hash as usize % table.buckets.len()];
+                while let Some(index) = slot {
+                    let entry = table.entries[index].as_ref().unwrap();
+                    if entry.hash == hash {
+                        let mut steps = -1;
+                        let equal = if matches!(entry.key, Value::Null) {
+                            false
+                        } else {
+                            self.py_equals(entry.key, key, &mut steps).ok()?
+                        };
+                        if equal {
+                            return Some((entry.value, 1.max(self.size(key).ok()?)));
+                        }
+                    }
+                    slot = entry.next;
+                }
+                None
+            }
+            Object::List(values) | Object::Tuple(values) => {
+                let mut start = key.number()?;
+                let count = values.len() as i32;
+                if start < 0.0 {
+                    start += f64::from(count);
+                }
+                if !(start >= 0.0 && start < f64::from(count)) {
+                    return None;
+                }
+                Some((*values.get(mono_i32(start) as usize)?, 1))
+            }
+            _ => None,
+        }
+    }
     pub fn dict_get(&self, dict: Value, key: Value) -> Result<Option<Value>> {
         Ok(self.table_slot(dict, key)?.map(|index| {
             self.table(dict).unwrap().entries[index]

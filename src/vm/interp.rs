@@ -255,9 +255,24 @@ impl Vm {
                 } else {
                     None
                 };
+                // One-key subscripts that succeed: read in place, without
+                // copying the index sequence.
+                let subscript = if fast.is_none() && op == Operator::Index {
+                    match self.heap.get(right) {
+                        Some(Object::Sequence(indices)) if indices.len() == 1 => {
+                            self.heap.subscript(left, indices[0])
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 if let Some(value) = fast {
                     thread.active.value = Value::Number(value);
                     charge!(1.0);
+                } else if let Some((value, steps)) = subscript {
+                    thread.active.value = value;
+                    charge!(f64::from(steps));
                 } else {
                     let result = check!(self.binary_value(left, right, op.text(), host));
                     thread.active.value = result.value;
@@ -1199,8 +1214,10 @@ impl Vm {
                 if self.heap.store(metadata.fields).version != version {
                     break;
                 }
-                if !binding.name.starts_with('_') {
-                    self.bind_import(current, binding.name, binding.value, binding.is_static)?;
+                let name = self.heap.symbol_name(binding.symbol);
+                if !name.starts_with('_') {
+                    let name = name.to_owned();
+                    self.bind_import(current, name, binding.value, binding.is_static)?;
                 }
             }
         } else {

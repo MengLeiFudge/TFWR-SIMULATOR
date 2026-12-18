@@ -108,8 +108,7 @@ impl Heap {
                         for binding in &self.store(module.fields).fields {
                             children.push(format!(
                                 "{}:{}:{}",
-                                binding
-                                    .name
+                                self.symbol_name(binding.symbol)
                                     .encode_utf16()
                                     .map(|unit| format!("{unit:04X}"))
                                     .collect::<String>(),

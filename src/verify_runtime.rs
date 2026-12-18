@@ -29,7 +29,7 @@ pub fn snapshot(execution: &Execution) -> Result<Json, String> {
         let mut variables = BTreeMap::new();
         for binding in &execution.vm.heap.store(globals).fields {
             variables.insert(
-                binding.name.clone(),
+                execution.vm.heap.symbol_name(binding.symbol).to_owned(),
                 json!([
                     execution
                         .vm
