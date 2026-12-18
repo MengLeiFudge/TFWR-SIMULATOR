@@ -43,6 +43,10 @@ pub fn upper_utf16(value: &[u16], culture: Culture) -> Vec<u16> {
     value.iter().map(|u| upper_unit(*u, culture)).collect()
 }
 pub fn lower(value: &str, culture: Culture) -> String {
+    // Both cultures map ASCII as `to_ascii_lowercase` does (tested below).
+    if value.is_ascii() {
+        return value.to_ascii_lowercase();
+    }
     let units: Vec<_> = value
         .encode_utf16()
         .map(|u| lower_unit(u, culture))
@@ -50,9 +54,37 @@ pub fn lower(value: &str, culture: Culture) -> String {
     String::from_utf16(&units).expect("casing preserves valid UTF16")
 }
 pub fn upper(value: &str, culture: Culture) -> String {
+    if value.is_ascii() {
+        return value.to_ascii_uppercase();
+    }
     let units: Vec<_> = value
         .encode_utf16()
         .map(|u| upper_unit(u, culture))
         .collect();
     String::from_utf16(&units).expect("casing preserves valid UTF16")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_casing_matches_the_culture_tables() {
+        for culture in [Culture::Invariant, Culture::EnGb] {
+            for unit in 0..128_u8 {
+                let lower = lower_unit(u16::from(unit), culture);
+                let upper = upper_unit(u16::from(unit), culture);
+                assert_eq!(
+                    lower,
+                    u16::from(unit.to_ascii_lowercase()),
+                    "{unit} {culture:?}"
+                );
+                assert_eq!(
+                    upper,
+                    u16::from(unit.to_ascii_uppercase()),
+                    "{unit} {culture:?}"
+                );
+            }
+        }
+    }
 }

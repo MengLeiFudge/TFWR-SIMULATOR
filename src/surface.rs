@@ -3681,9 +3681,9 @@ impl World {
             }
             self.unlock(&base, level)?;
         }
-        if let Some(definition) = self.catalogue.unlocks.get(&base).cloned() {
+        if let Some(name) = self.catalogue.unlocks.get(&base).map(|d| d.name.clone()) {
             self.unlock(&base, level)?;
-            self.unlock_all_in(&definition.name)?;
+            self.unlock_all_in(&name)?;
         } else {
             self.unlock(&base, level)?;
         }
@@ -3732,18 +3732,17 @@ impl World {
         Ok(())
     }
     fn unlock_all_in(&mut self, name: &str) -> Result<()> {
-        let definition = self
-            .catalogue
+        let catalogue = Arc::clone(&self.catalogue);
+        let definition = catalogue
             .unlocks
             .get(name)
-            .cloned()
             .ok_or_else(|| Error(format!("unknown_unlock:{name}")))?;
-        for value in definition.unlock_names {
+        for value in &definition.unlock_names {
             let first = value
                 .chars()
                 .next()
                 .ok_or_else(|| Error("empty_unlock_name".into()))?;
-            if value == definition.name
+            if *value == definition.name
                 || (first.is_ascii_digit()
                     && first.to_digit(10).unwrap() as i32 > self.num_unlocked(&definition.name))
             {
@@ -3752,7 +3751,7 @@ impl World {
             let key = if first.is_ascii_digit() {
                 &value[1..]
             } else {
-                &value
+                value
             };
             let old = self.unlocks.is_unlocked(key, &self.catalogue);
             self.unlock(key, 1)?;
