@@ -182,46 +182,52 @@ impl BufferedCrypto {
             entropy,
         })
     }
-    fn mix(&mut self) -> u64 {
-        self.salt_state = self.salt_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut value = self.salt_state;
+    #[inline]
+    fn mix_state(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = *state;
         value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         value ^ (value >> 31)
     }
     pub fn salt_bytes(&mut self, bytes: &mut [u8]) {
+        Self::salt_bytes_with(&mut self.salt_state, bytes);
+    }
+    fn salt_bytes_with(salt_state: &mut u64, bytes: &mut [u8]) {
         let (chunks, tail) = bytes.as_chunks_mut::<8>();
+        let mut state = *salt_state;
         for chunk in chunks {
-            let mask = self.mix().to_le_bytes();
-            for (index, byte) in chunk.iter_mut().enumerate() {
-                *byte ^= mask[index];
-            }
+            let mask = Self::mix_state(&mut state);
+            let word = u64::from_le_bytes(*chunk) ^ mask;
+            *chunk = word.to_le_bytes();
         }
         if !tail.is_empty() {
-            let mask = self.mix().to_le_bytes();
+            let mask = Self::mix_state(&mut state).to_le_bytes();
             for (index, byte) in tail.iter_mut().enumerate() {
                 *byte ^= mask[index];
             }
         }
+        *salt_state = state;
     }
+    #[inline]
     pub fn next_i32(&mut self) -> Result<i32> {
         if self.position >= self.buffer.len() {
-            // Move the buffer out temporarily so salting does not alias self.
-            let mut buffer = std::mem::take(&mut self.buffer);
-            if let Err(error) = self.entropy.fill(&mut buffer) {
-                self.buffer = buffer;
-                return Err(error);
-            }
-            self.salt_bytes(&mut buffer);
-            self.buffer = buffer;
-            self.position = 0;
+            self.refill()?;
         }
-        let bytes: &[u8; 4] = self.buffer[self.position..self.position + 4]
+        let pos = self.position;
+        let bytes: &[u8; 4] = self.buffer[pos..pos + 4]
             .try_into()
             .expect("aligned 4-byte stream buffer");
         let value = (u32::from_le_bytes(*bytes) & 0x7fff_ffff) as i32;
-        self.position += 4;
+        self.position = pos + 4;
         Ok(if value == i32::MAX { value - 1 } else { value })
+    }
+    #[cold]
+    fn refill(&mut self) -> Result<()> {
+        self.entropy.fill(&mut self.buffer)?;
+        Self::salt_bytes_with(&mut self.salt_state, &mut self.buffer);
+        self.position = 0;
+        Ok(())
     }
     pub fn next_double(&mut self) -> Result<f64> {
         Ok(self.next_i32()? as f64 * (1.0 / i32::MAX as f64))

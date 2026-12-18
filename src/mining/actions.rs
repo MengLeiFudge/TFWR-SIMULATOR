@@ -261,7 +261,7 @@ impl World {
             .at(p)
             .entity
             .and_then(|id| self.entity(id))
-            .is_some_and(|e| e.definition.name == "dynamite")
+            .is_some_and(|e| self.entity_def(e).name == "dynamite")
         {
             *ops = self.action_ops.min(*ops);
             drops.items.fill(0.0);

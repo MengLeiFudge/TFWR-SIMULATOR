@@ -268,11 +268,53 @@ pub struct ItemDef {
     pub dlc: DlcType,
     pub record: Record,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntityClass {
+    Entity,
+    Growable,
+    Tree,
+    Pumpkin,
+    Sunflower,
+    Cactus,
+    DeadPumpkin,
+    UndergroundTreasure,
+    Dynamite,
+    Rice,
+    Bamboo,
+    Apple,
+    Dinosaur,
+    Hedge,
+    Treasure,
+    Unknown,
+}
+impl EntityClass {
+    fn of(class_name: &str) -> Self {
+        match class_name {
+            "Entity" => Self::Entity,
+            "Growable" | "BushPlant" => Self::Growable,
+            "TreePlant" => Self::Tree,
+            "Pumpkin" => Self::Pumpkin,
+            "Sunflower" => Self::Sunflower,
+            "Cactus" => Self::Cactus,
+            "DeadPumpkin" => Self::DeadPumpkin,
+            "UndergroundTreasure" => Self::UndergroundTreasure,
+            "Dynamite" => Self::Dynamite,
+            "Rice" => Self::Rice,
+            "Bamboo" => Self::Bamboo,
+            "Apple" => Self::Apple,
+            "Dinosaur" => Self::Dinosaur,
+            "HedgePlant" => Self::Hedge,
+            "Treasure" => Self::Treasure,
+            _ => Self::Unknown,
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct EntityDef {
     pub id: usize,
     pub name: String,
     pub class_name: String,
+    pub class: EntityClass,
     pub dlc: DlcType,
     pub grow_time_mean: f32,
     pub grow_time_deviation: f32,
@@ -296,6 +338,8 @@ pub struct EntityDef {
 pub struct GroundDef {
     pub id: usize,
     pub name: String,
+    pub arc_name: Arc<str>,
+    pub name_hash: i32,
     pub controller: String,
     pub dlc: DlcType,
     pub max_hardness: i32,
@@ -393,7 +437,9 @@ pub struct Catalogue {
     pub records: Vec<Record>,
     pub items: Vec<ItemDef>,
     pub entities: BTreeMap<String, Arc<EntityDef>>,
+    pub entity_defs: Vec<Arc<EntityDef>>,
     pub grounds: BTreeMap<String, Arc<GroundDef>>,
+    pub ground_defs: Vec<Arc<GroundDef>>,
     pub unlocks: BTreeMap<String, UnlockDef>,
     pub boards: BTreeMap<String, BoardDef>,
     pub hats: BTreeMap<String, HatDef>,
@@ -405,9 +451,9 @@ pub struct Catalogue {
     pub unlock_order: Vec<String>,
     pub board_order: Vec<String>,
     pub hat_order: Vec<String>,
-    item_ids: BTreeMap<String, usize>,
+    item_ids: crate::fxhash::FxHashMap<String, usize>,
     record_ids: BTreeMap<String, usize>,
-    dlc_keys: BTreeMap<String, DlcType>,
+    dlc_keys: crate::fxhash::FxHashMap<String, DlcType>,
     prospect_costs: [OnceLock<Result<crate::stock::Stock>>; 2],
 }
 
@@ -587,7 +633,7 @@ impl Catalogue {
                 .unwrap()
         });
         let mut items = vec![];
-        let mut item_ids = BTreeMap::new();
+        let mut item_ids = crate::fxhash::FxHashMap::default();
         for (id, record) in item_records.into_iter().enumerate() {
             let name = record.string("itemName")?.to_owned();
             if name.is_empty() || item_ids.insert(name.clone(), id).is_some() {
@@ -631,7 +677,9 @@ impl Catalogue {
             design: designs[0].clone(),
             drone: drones[0].clone(),
             entities: BTreeMap::new(),
+            entity_defs: vec![],
             grounds: BTreeMap::new(),
+            ground_defs: vec![],
             unlocks: BTreeMap::new(),
             boards: BTreeMap::new(),
             hats: BTreeMap::new(),
@@ -641,7 +689,7 @@ impl Catalogue {
             unlock_order: vec![],
             board_order: vec![],
             hat_order: vec![],
-            dlc_keys: BTreeMap::new(),
+            dlc_keys: crate::fxhash::FxHashMap::default(),
             prospect_costs: Default::default(),
             records: records.clone(),
         };
@@ -823,10 +871,13 @@ impl Catalogue {
                 )?;
                 let name = record.string("objectName")?.to_owned();
                 let id = self.entity_order.len();
+                let class_name: String = record.string("className")?.into();
+                let class = EntityClass::of(&class_name);
                 let value = EntityDef {
                     id,
                     name: name.clone(),
-                    class_name: record.string("className")?.into(),
+                    class_name,
+                    class,
                     dlc: DlcType::from_record(&record)?,
                     grow_time_mean: record.single("meanGrowTime")?,
                     grow_time_deviation: record.single("growTimeDeviationPercent")?,
@@ -846,14 +897,16 @@ impl Catalogue {
                     goo_mesh_count: record.array("gooMeshes")?.len(),
                     record,
                 };
+                let arc = Arc::new(value);
                 if name.is_empty()
                     || self
                         .entities
-                        .insert(name.clone(), Arc::new(value))
+                        .insert(name.clone(), arc.clone())
                         .is_some()
                 {
                     return Err(AssetError(format!("invalid/duplicate entity {name:?}")));
                 }
+                self.entity_defs.push(arc);
                 self.entity_order.push(name);
             }
             "GroundSO" | "MushroomGroundSO" => {
@@ -863,9 +916,15 @@ impl Catalogue {
                 )?;
                 let name = record.string("objectName")?.to_owned();
                 let id = self.ground_order.len();
+                let arc_name: Arc<str> = Arc::from(name.as_str());
+                let name_hash = crate::value::string_hash(
+                    &name.encode_utf16().collect::<Vec<_>>(),
+                );
                 let value = GroundDef {
                     id,
                     name: name.clone(),
+                    arc_name,
+                    name_hash,
                     controller: record.string("controller")?.into(),
                     dlc: DlcType::from_record(&record)?,
                     max_hardness: record.integer("maxHardness")?,
@@ -880,9 +939,11 @@ impl Catalogue {
                     yield_upgrade: record.string("yieldUpgradeName")?.into(),
                     record,
                 };
-                if name.is_empty() || self.grounds.insert(name.clone(), Arc::new(value)).is_some() {
+                let arc = Arc::new(value);
+                if name.is_empty() || self.grounds.insert(name.clone(), arc.clone()).is_some() {
                     return Err(AssetError(format!("invalid/duplicate ground {name:?}")));
                 }
+                self.ground_defs.push(arc);
                 self.ground_order.push(name);
             }
             "UnlockSO" => {
@@ -1075,7 +1136,7 @@ impl Catalogue {
                 track(unlock.dlc, name);
             }
         }
-        self.dlc_keys = keys;
+        self.dlc_keys = keys.into_iter().collect();
         Ok(())
     }
     fn validate_semantic_references(&self) -> Result<()> {

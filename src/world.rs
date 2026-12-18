@@ -10,7 +10,7 @@ pub struct TimerOwner {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimerId {
-    slot: usize,
+    slot: u32,
     generation: u64,
 }
 
@@ -33,9 +33,9 @@ pub enum Next<E> {
 pub struct Clock<E> {
     pub now: Duration,
     pub paused: bool,
-    queue: TimerQueue<TimerId>,
+    queue: TimerQueue<u32>,
     timers: Vec<Timer<E>>,
-    free: Vec<usize>,
+    free: Vec<u32>,
     discarded: Vec<E>,
     event_owner: Option<fn(&E) -> Option<TimerOwner>>,
     owner_counts: crate::fxhash::FxHashMap<TimerOwner, usize>,
@@ -79,56 +79,63 @@ impl<E> Clock<E> {
     }
 
     pub fn schedule_at(&mut self, event: E, time: Duration) -> TimerId {
-        if let Some(owner) = self.event_owner.and_then(|classify| classify(&event)) {
+        if let Some(classify) = self.event_owner
+            && let Some(owner) = classify(&event)
+        {
             *self.owner_counts.entry(owner).or_default() += 1;
         }
         let slot = if let Some(slot) = self.free.pop() {
-            let timer = &mut self.timers[slot];
+            let timer = &mut self.timers[slot as usize];
             timer.generation = timer.generation.wrapping_add(1);
             timer.event = Some(event);
             timer.stopped = false;
             slot
         } else {
+            let slot = self.timers.len() as u32;
             self.timers.push(Timer {
                 generation: 0,
                 event: Some(event),
                 stopped: false,
             });
-            self.timers.len() - 1
+            slot
         };
         let id = TimerId {
             slot,
-            generation: self.timers[slot].generation,
+            generation: self.timers[slot as usize].generation,
         };
-        self.queue.push(id, time);
+        self.queue.push(slot, time);
         id
     }
 
-    pub fn stop(&mut self, id: TimerId) {
-        if let Some(timer) = self.timers.get_mut(id.slot)
+    #[inline]
+    pub fn stop(&mut self, id: TimerId) -> bool {
+        if let Some(timer) = self.timers.get_mut(id.slot as usize)
             && timer.generation == id.generation
             && timer.event.is_some()
+            && !timer.stopped
         {
             timer.stopped = true;
+            return true;
         }
+        false
     }
 
-    fn stopped(&self, id: TimerId) -> bool {
-        self.timers
-            .get(id.slot)
-            .is_none_or(|timer| timer.generation != id.generation || timer.stopped)
+    #[inline]
+    fn stopped_slot(&self, slot: u32) -> bool {
+        self.timers[slot as usize].stopped
     }
 
-    fn remove(&mut self, id: TimerId) -> Option<E> {
-        let timer = &mut self.timers[id.slot];
-        if timer.generation != id.generation {
-            return None;
-        }
+    #[inline]
+    fn remove_slot(&mut self, slot: u32) -> (TimerId, Option<E>) {
+        let timer = &mut self.timers[slot as usize];
+        let id = TimerId {
+            slot,
+            generation: timer.generation,
+        };
         let event = timer.event.take();
-        self.free.push(id.slot);
-        if let Some(owner) = event
-            .as_ref()
-            .and_then(|event| self.event_owner.and_then(|classify| classify(event)))
+        self.free.push(slot);
+        if let Some(classify) = self.event_owner
+            && let Some(owner) = event.as_ref().and_then(classify)
         {
             let count = self
                 .owner_counts
@@ -139,7 +146,7 @@ impl<E> Clock<E> {
                 self.owner_counts.remove(&owner);
             }
         }
-        event
+        (id, event)
     }
 
     pub fn next_timer_time(&self) -> Option<Duration> {
@@ -161,12 +168,27 @@ impl<E> Clock<E> {
         execution_next: Option<Duration>,
         stop_on_finished: bool,
     ) -> Next<E> {
+        self.advance_with_discard(goal, execution_next, stop_on_finished, true)
+    }
+
+    #[inline]
+    pub fn advance_with_discard(
+        &mut self,
+        goal: Duration,
+        execution_next: Option<Duration>,
+        stop_on_finished: bool,
+        record_discarded: bool,
+    ) -> Next<E> {
         if self.paused || (stop_on_finished && execution_next.is_none()) {
             return Next::Paused;
         }
-        while self.now < goal && self.queue.peek().is_some_and(|(id, _)| self.stopped(*id)) {
-            let (id, _) = self.queue.pop().unwrap();
-            if let Some(event) = self.remove(id) {
+        while self.now < goal
+            && let Some((&slot, _)) = self.queue.peek()
+            && self.stopped_slot(slot)
+        {
+            let (slot, _) = self.queue.pop().unwrap();
+            let (_, event) = self.remove_slot(slot);
+            if record_discarded && let Some(event) = event {
                 self.discarded.push(event);
             }
         }
@@ -181,12 +203,13 @@ impl<E> Clock<E> {
             && execution_next.is_none_or(|next| next >= time)
         {
             self.now = time;
-            let (id, _) = self.queue.pop().unwrap();
+            let (slot, _) = self.queue.pop().unwrap();
+            let (id, event) = self.remove_slot(slot);
             // A stopped timer at an exact goal boundary can still execute
             // in the shipped method because its pruning guard is strict.
             return Next::Timer {
                 id,
-                event: self.remove(id).expect("live queued timer"),
+                event: event.expect("live queued timer"),
             };
         }
         self.now = execution_next.expect("due execution or timer");
@@ -373,7 +396,7 @@ mod tests {
                     handles.push(clock.schedule(event, Duration((state >> 24) as i64 & 31)));
                 }
                 2 if !handles.is_empty() => {
-                    clock.stop(handles[(state >> 32) as usize % handles.len()])
+                    clock.stop(handles[(state >> 32) as usize % handles.len()]);
                 }
                 _ => {
                     clock.advance(clock.now + Duration(11), None, false);

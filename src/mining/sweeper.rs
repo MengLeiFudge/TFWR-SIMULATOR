@@ -40,7 +40,7 @@ impl World {
                         .at(point.column())
                         .entity
                         .and_then(|id| self.entity(id))
-                        .is_some_and(|e| e.definition.name == "dynamite")
+                        .is_some_and(|e| self.entity_def(e).name == "dynamite")
                         && self.at(point.column()).depth == point.z;
                     if dynamite || is_mine(&ground) || ground.is("soot") {
                         remaining = energy;

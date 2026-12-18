@@ -595,7 +595,7 @@ impl Prepared {
         cache: &mut CodeCache,
     ) -> Result<Json, String> {
         let mut factory = StreamFactory::new(entropy.entropy(seed));
-        let world = self
+        let mut world = self
             .config
             .create_world_for_seed(
                 seed,
@@ -605,6 +605,9 @@ impl Prepared {
                 None,
             )
             .map_err(|error| error.to_string())?;
+        if self.maximum.0 == i64::MAX {
+            world.set_unbounded_goal(true);
+        }
         let mut vm =
             Vm::with_shared_environment(Arc::clone(&self.sources), Arc::clone(&self.environment));
         vm.adopt_cache(std::mem::take(cache));

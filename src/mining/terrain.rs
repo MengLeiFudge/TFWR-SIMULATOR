@@ -93,7 +93,7 @@ impl World {
     }
     pub fn initialize_mining_column(&mut self, p: Position, starting_chunk: i32) -> Result<()> {
         let depth = starting_chunk.wrapping_mul(16);
-        self.at_mut(p).depth = depth;
+        self.set_cell_depth(p, depth);
         self.ensure_mining_chunk(depth)?;
         if depth == 0
             && self
@@ -128,6 +128,32 @@ impl World {
         let size = self.size;
         let chunk = self.underground.chunk_mut(p.z).unwrap();
         let was_absent = !chunk.present(p, size);
+        if !was_absent && hardness.is_none() {
+            let existing = chunk.at(p, size);
+            if existing.is(name)
+                && existing.managed_variant == 0
+                && existing.variant == crate::underground::Variant::Original
+            {
+                let def = self
+                    .catalogue
+                    .grounds
+                    .get(name)
+                    .ok_or_else(|| Error(format!("unknown_ground:{name}")))?;
+                if existing.hardness == def.max_hardness
+                    && existing.stability == def.stability
+                    && def.record.kind != "MushroomGroundSO"
+                {
+                    let col = p.column();
+                    self.underground.mark_changed(col);
+                    let cell = &self.cells[size.index(col)];
+                    if cell.depth == p.z && cell.ground == name && cell.hardness == def.max_hardness
+                    {
+                        return Ok(());
+                    }
+                    return self.sync_mining_column(col);
+                }
+            }
+        }
         let mut ground = Ground::named(&self.catalogue, name)?;
         if let Some(hardness) = hardness {
             ground.hardness = hardness;
@@ -135,7 +161,9 @@ impl World {
         *chunk.at_mut(p, size) = ground;
         chunk.set_present(p, size, true);
         if was_absent {
-            self.at_mut(p.column()).depth -= 1;
+            let col = p.column();
+            let depth = self.at(col).depth - 1;
+            self.set_cell_depth(col, depth);
         }
         self.underground.mark_changed(p.column());
         self.sync_mining_column(p.column())
@@ -154,7 +182,7 @@ impl World {
                 false,
             );
         }
-        self.at_mut(p).depth = depth;
+        self.set_cell_depth(p, depth);
         self.underground.maximum_uncovered_depth =
             self.underground.maximum_uncovered_depth.max(depth);
         self.sync_mining_column(p)?;

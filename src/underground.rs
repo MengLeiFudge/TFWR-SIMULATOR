@@ -151,7 +151,7 @@ pub struct Ground {
 impl Ground {
     pub fn new(def: &GroundDef) -> Self {
         Self {
-            definition: Some(Arc::from(def.name.as_str())),
+            definition: Some(Arc::clone(&def.arc_name)),
             hardness: def.max_hardness,
             stability: def.stability,
             variant: if def.record.kind == "MushroomGroundSO" {

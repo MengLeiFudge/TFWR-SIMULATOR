@@ -30,17 +30,18 @@ impl World {
         Ok(())
     }
     pub fn mining_entity_restarted(&mut self, id: EntityId) -> Result<()> {
-        let Some(entity) = self.entity(id).cloned() else {
+        let Some(entity) = self.entity(id) else {
             return Ok(());
         };
         if !matches!(entity.kind, Kind::Bamboo { .. }) {
             return Ok(());
         }
+        let position = entity.position;
         let noise = crate::opensimplex::OpenSimplexNoise::new(self.bamboo_seed as i64);
         let bias = (noise
             .evaluate2(
-                entity.position.x as f64 / 2.0 + 97.0,
-                entity.position.y as f64 / 2.0 + 97.0,
+                position.x as f64 / 2.0 + 97.0,
+                position.y as f64 / 2.0 + 97.0,
             )
             .map_err(|_| Error("IndexOutOfRangeException".into()))?
             / 2.0
@@ -68,12 +69,13 @@ impl World {
         Ok(())
     }
     pub fn mining_entity_planted(&mut self, id: EntityId) -> Result<()> {
-        let Some(entity) = self.entity(id).cloned() else {
+        let Some(entity) = self.entity(id) else {
             return Ok(());
         };
         if matches!(entity.kind, Kind::Rice) && self.at(entity.position).ground == "clay" {
+            let (position, depth) = (entity.position, entity.depth);
             self.set_mining_ground(
-                Point::new(entity.position.x, entity.position.y, entity.depth),
+                Point::new(position.x, position.y, depth),
                 "rice_terrace",
                 None,
             )?;
@@ -81,27 +83,23 @@ impl World {
         Ok(())
     }
     pub fn mining_entity_fully_grown(&mut self, id: EntityId) -> Result<()> {
-        let Some(entity) = self.entity(id).cloned() else {
+        let Some(entity) = self.entity(id) else {
             return Ok(());
         };
-        match entity.kind {
+        let (kind, position) = (entity.kind, entity.position);
+        match kind {
             Kind::Rice => self.set_mining_ground(
-                Point::new(
-                    entity.position.x,
-                    entity.position.y,
-                    self.at(entity.position).depth,
-                ),
+                Point::new(position.x, position.y, self.at(position).depth),
                 "dry_rice_terrace",
                 None,
             )?,
             Kind::Bamboo { .. } => self.grow_mining_bamboo(id, None)?,
             Kind::Dynamite => {
-                let depth = self.at(entity.position).depth;
-                let ground =
-                    self.mining_ground(Point::new(entity.position.x, entity.position.y, depth))?;
+                let depth = self.at(position).depth;
+                let ground = self.mining_ground(Point::new(position.x, position.y, depth))?;
                 if ground.is("soot") {
                     self.score_mining_sweeper(
-                        Point::new(entity.position.x, entity.position.y, depth - 1),
+                        Point::new(position.x, position.y, depth - 1),
                         true,
                     )?;
                 }
@@ -133,7 +131,8 @@ impl World {
         if let Kind::Bamboo { height, .. } = &mut self.entity_mut(id).unwrap().kind {
             *height += 1;
         }
-        let definition = entity.definition.clone();
+        let def = self.def(entity.def_id);
+        let (deviation, mean) = (def.grow_time_deviation, def.grow_time_mean);
         let sample = self
             .random
             .various
@@ -143,8 +142,8 @@ impl World {
         let mut growth = self.entity_mut(id).unwrap().growth.take().unwrap();
         let immediate = growth.restart(
             sample,
-            definition.grow_time_deviation,
-            definition.grow_time_mean,
+            deviation,
+            mean,
             factor,
             &mut self.clock,
             WorldEvent::Grow(id),
@@ -153,7 +152,7 @@ impl World {
         if immediate {
             self.fully_grown(id)?;
         } else {
-            self.retain_entity_timer(id);
+            self.record_entity_timer_scheduled(id);
         }
         Ok(())
     }
@@ -242,7 +241,7 @@ impl World {
         let entity = self
             .entity(id)
             .ok_or_else(|| Error("stale_entity".into()))?;
-        let definition = &entity.definition;
+        let definition = self.entity_def(entity);
         let mut drops = Stock::empty(self.stock.items.len());
         if let Some(item) = definition.drop_item {
             drops.items[item] = definition.drop_amount

@@ -1,6 +1,7 @@
 //! Tracing happens only between scheduler steps, when every interpreter value
 //! resides in a continuation, namespace, cache, or explicit scheduler root.
 use super::*;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use value::{CloneMap, Collection, ScopeCloner, ScopeRoots};
 
 pub(super) fn allocate_scope(
@@ -25,8 +26,8 @@ pub(super) fn allocate_scope(
 struct ScopeGraph<'a> {
     scopes: &'a [Scope],
     codes: &'a [Code],
-    marked_codes: HashSet<u32>,
-    marked_scopes: HashSet<u32>,
+    marked_codes: FxHashSet<u32>,
+    marked_scopes: FxHashSet<u32>,
 }
 impl ScopeGraph<'_> {
     fn code_values(&mut self, id: u32) -> Result<Vec<Value>> {
@@ -96,7 +97,7 @@ struct ScopeCopies<'a> {
     codes: &'a mut Vec<Code>,
     free_codes: &'a mut Vec<u32>,
     code_revision: &'a mut u64,
-    code_copies: HashMap<u32, u32>,
+    code_copies: FxHashMap<u32, u32>,
 }
 
 fn copy_code(codes: &mut Vec<Code>, free_codes: &mut Vec<u32>, module: u32) -> u32 {
@@ -237,7 +238,7 @@ impl Vm {
             codes: &mut self.codes,
             free_codes: &mut self.free_codes,
             code_revision: &mut self.code_revision,
-            code_copies: HashMap::new(),
+            code_copies: FxHashMap::default(),
         };
         values
             .iter()
@@ -267,8 +268,8 @@ impl Vm {
         let mut graph = ScopeGraph {
             scopes: &self.scopes,
             codes: &self.codes,
-            marked_codes: HashSet::new(),
-            marked_scopes: HashSet::new(),
+            marked_codes: FxHashSet::default(),
+            marked_scopes: FxHashSet::default(),
         };
         let mut stores = vec![];
         for scope in roots {

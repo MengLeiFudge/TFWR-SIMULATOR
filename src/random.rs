@@ -94,9 +94,24 @@ impl MonoRandom {
     }
 
     pub fn fill_bytes(&mut self, output: &mut [u8]) {
+        let mut next = self.next;
+        let mut next_pair = self.next_pair;
+        let values = &mut self.values;
         for byte in output {
-            *byte = self.next_i32() as u8;
+            next = if next >= 55 { 1 } else { next + 1 };
+            next_pair = if next_pair >= 55 { 1 } else { next_pair + 1 };
+            let mut value = values[next].wrapping_sub(values[next_pair]);
+            if value == i32::MAX {
+                value -= 1;
+            }
+            if value < 0 {
+                value = value.wrapping_add(i32::MAX);
+            }
+            values[next] = value;
+            *byte = value as u8;
         }
+        self.next = next;
+        self.next_pair = next_pair;
     }
 }
 

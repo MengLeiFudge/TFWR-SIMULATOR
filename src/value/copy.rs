@@ -1,11 +1,12 @@
 use super::*;
+use crate::fxhash::FxHashMap;
 
 #[derive(Default, Debug)]
 pub struct CloneMap {
-    pub objects: HashMap<ObjId, ObjId>,
-    pub stores: HashMap<StoreId, StoreId>,
-    pub scopes: HashMap<u32, u32>,
-    pub modules: HashMap<StoreId, ObjId>,
+    pub objects: FxHashMap<ObjId, ObjId>,
+    pub stores: FxHashMap<StoreId, StoreId>,
+    pub scopes: FxHashMap<u32, u32>,
+    pub modules: FxHashMap<StoreId, ObjId>,
 }
 pub trait ScopeCloner {
     fn copy_scope(&mut self, scope: u32, heap: &mut Heap, copies: &mut CloneMap) -> Result<u32>;

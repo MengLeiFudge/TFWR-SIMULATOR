@@ -5,62 +5,105 @@ use crate::numeric::Duration;
 
 #[derive(Clone, Debug, Default)]
 pub struct TimerQueue<T> {
-    nodes: Vec<(T, Duration)>,
+    times: Vec<i64>,
+    values: Vec<T>,
 }
 
-impl<T> TimerQueue<T> {
+impl<T: Copy> TimerQueue<T> {
     pub fn new() -> Self {
-        Self { nodes: Vec::new() }
+        Self {
+            times: Vec::new(),
+            values: Vec::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.times.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.times.is_empty()
     }
 
+    #[inline]
     pub fn peek(&self) -> Option<(&T, Duration)> {
-        self.nodes.first().map(|(value, time)| (value, *time))
+        let time = *self.times.first()?;
+        Some((&self.values[0], Duration(time)))
     }
 
+    #[inline]
     pub fn push(&mut self, value: T, time: Duration) {
-        let mut slot = self.nodes.len();
-        self.nodes.push((value, time));
+        let key = time.0;
+        let mut slot = self.times.len();
+        self.times.push(key);
+        self.values.push(value);
         while slot > 0 {
-            let parent = (slot - 1) / 4;
-            if time >= self.nodes[parent].1 {
+            let parent = (slot - 1) >> 2;
+            let parent_time = self.times[parent];
+            if key >= parent_time {
                 break;
             }
-            self.nodes.swap(slot, parent);
+            self.times[slot] = parent_time;
+            self.values[slot] = self.values[parent];
             slot = parent;
         }
+        self.times[slot] = key;
+        self.values[slot] = value;
     }
 
+    #[inline]
     pub fn pop(&mut self) -> Option<(T, Duration)> {
-        if self.nodes.is_empty() {
+        let len = self.times.len();
+        if len == 0 {
             return None;
         }
-        let result = self.nodes.swap_remove(0);
+        let result = (self.values[0], Duration(self.times[0]));
+        let last_time = self.times.pop().unwrap();
+        let last_value = self.values.pop().unwrap();
+        let new_len = len - 1;
+        if new_len == 0 {
+            return Some(result);
+        }
         let mut slot = 0;
-        while slot < self.nodes.len() {
-            let first_child = 4 * slot + 1;
-            if first_child >= self.nodes.len() {
+        loop {
+            let first = (slot << 2) + 1;
+            if first >= new_len {
                 break;
             }
-            let mut best = first_child;
-            for child in first_child + 1..(first_child + 4).min(self.nodes.len()) {
-                if self.nodes[child].1 < self.nodes[best].1 {
-                    best = child;
+            let best = if first + 4 <= new_len {
+                let t0 = self.times[first];
+                let t1 = self.times[first + 1];
+                let t2 = self.times[first + 2];
+                let t3 = self.times[first + 3];
+                // Preserve strict leftmost tie-breaking: `<` only replaces on strictly smaller.
+                let (b01, v01) = if t1 < t0 { (first + 1, t1) } else { (first, t0) };
+                let (b23, v23) = if t3 < t2 {
+                    (first + 3, t3)
+                } else {
+                    (first + 2, t2)
+                };
+                if v23 < v01 { b23 } else { b01 }
+            } else {
+                let mut best = first;
+                let mut best_time = self.times[first];
+                for (offset, &t) in self.times[first + 1..new_len].iter().enumerate() {
+                    if t < best_time {
+                        best_time = t;
+                        best = first + 1 + offset;
+                    }
                 }
-            }
-            if self.nodes[slot].1 <= self.nodes[best].1 {
+                best
+            };
+            let best_time = self.times[best];
+            if last_time <= best_time {
                 break;
             }
-            self.nodes.swap(slot, best);
+            self.times[slot] = best_time;
+            self.values[slot] = self.values[best];
             slot = best;
         }
+        self.times[slot] = last_time;
+        self.values[slot] = last_value;
         Some(result)
     }
 }

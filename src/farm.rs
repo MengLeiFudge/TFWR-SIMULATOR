@@ -4,7 +4,7 @@ use crate::{
     numeric::mono_i32,
     stock::Stock,
 };
-use std::{borrow::Cow, collections::BTreeMap, fmt};
+use std::{borrow::Cow, fmt};
 
 fn canonical_key(key: &str) -> Cow<'_, str> {
     if key
@@ -57,7 +57,7 @@ impl Math for UnavailableMath {
 #[derive(Clone, Debug)]
 pub struct Unlocks {
     entries: Vec<(String, i32)>,
-    indices: BTreeMap<String, usize>,
+    indices: crate::fxhash::FxHashMap<String, usize>,
     pub installed_dlcs: u32,
     pub speed_upgrades: i32,
     pub digging_upgrades: i32,
@@ -71,7 +71,7 @@ impl Unlocks {
     pub fn new(installed_dlcs: u32) -> Self {
         Self {
             entries: vec![],
-            indices: BTreeMap::new(),
+            indices: crate::fxhash::FxHashMap::default(),
             installed_dlcs,
             speed_upgrades: 0,
             digging_upgrades: 0,

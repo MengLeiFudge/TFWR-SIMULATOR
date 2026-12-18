@@ -73,6 +73,25 @@ impl Stock {
             }
         }
     }
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    pub fn contains_scaled(&self, base: &[f64], multiplier: f64) -> bool {
+        self.items
+            .iter()
+            .zip(base)
+            .all(|(have, cost)| !(*have < *cost * multiplier))
+    }
+    pub fn remove_scaled_partially(&mut self, base: &[f64], multiplier: f64) {
+        for (have, cost) in self.items.iter_mut().zip(base) {
+            *have = math_max(0.0, *have - *cost * multiplier);
+        }
+    }
+    pub fn remove_scaled(&mut self, base: &[f64], multiplier: f64) -> bool {
+        if !self.contains_scaled(base, multiplier) {
+            return false;
+        }
+        self.remove_scaled_partially(base, multiplier);
+        true
+    }
     pub fn clear(&mut self) {
         self.items.fill(0.0);
     }

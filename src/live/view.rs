@@ -240,7 +240,7 @@ pub(super) fn snapshot(
                         } else {
                             0
                         },
-                        name: entity.definition.name.clone(),
+                        name: world.entity_def(entity).name.clone(),
                         growth,
                         grown,
                         variant,
@@ -249,8 +249,8 @@ pub(super) fn snapshot(
                             .growth
                             .as_ref()
                             .and_then(|growth| growth.weird.then_some(growth.goo_index)),
-                        companion: entity.companion.as_ref().map(|(name, pos)| CompanionView {
-                            entity: name.name.clone(),
+                        companion: entity.companion.as_ref().map(|(def_id, pos)| CompanionView {
+                            entity: world.def(*def_id).name.clone(),
                             x: pos.x,
                             y: pos.y,
                         }),

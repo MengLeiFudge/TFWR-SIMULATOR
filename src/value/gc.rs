@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::HashSet;
+use crate::fxhash::FxHashSet;
 
 pub trait ScopeRoots {
     fn scope_stores(&mut self, scope: u32) -> Result<Vec<StoreId>>;
@@ -60,7 +60,7 @@ impl Heap {
     ) -> Result<Collection> {
         let mut object_marks = vec![false; self.objects.len()];
         let mut store_marks = vec![false; self.stores.len()];
-        let mut scope_marks = HashSet::new();
+        let mut scope_marks = FxHashSet::default();
         let mut work: Vec<Root> = values
             .iter()
             .copied()
