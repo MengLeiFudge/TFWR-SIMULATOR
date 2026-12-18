@@ -81,6 +81,30 @@ fn main() -> ExitCode {
                 }
             }
         }
+        [command, assets, binding, fixture, reference]
+            if command == "verify-world" || command == "verify-mining" =>
+        {
+            let verify = if command == "verify-world" {
+                tfwr_sim::verify_world::verify
+            } else {
+                tfwr_sim::underground::verify::actions
+            };
+            match verify(
+                assets.as_ref(),
+                binding.as_ref(),
+                fixture.as_ref(),
+                reference.as_ref(),
+            ) {
+                Ok(checks) => {
+                    println!("PASS: {checks} world snapshots");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("FAIL: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         [command, path]
             if matches!(
                 command.as_str(),
