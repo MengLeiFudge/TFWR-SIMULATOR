@@ -12,6 +12,22 @@ The Rust extractor reproduced all 282 catalogue records in order, including exac
 
 ## Performance
 
+### Against the game's own runtime
+
+Vanilla is the game's own Core and Utils DLLs, run headless under its Unity Mono runtime on Windows. Both engines ran the same five fixtures with the same scripts, seed and entropy, each pinned to one logical CPU of the same Ryzen 7 5800X PC. The simulator ran under WSL. Vanilla timings date from 2026-11-19 on Steam build `26732695`. The simulator timings are from commit `bed54ea`. Each figure is a median: three fresh processes for vanilla, five for the simulator. Wall time includes startup, loading and the initial and final state captures. Every simulator run reproduced vanilla's initial state, every scheduler step, the step indices and goal completion exactly.
+
+| Fixture | Vanilla | Simulator | Simulator (PGO) | Speedup | Speedup (PGO) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Dynamic module reads and calls | 2.156 s | 0.068 s | 0.058 s | 32× | 37× |
+| Hay | 2.701 s | 0.117 s | 0.098 s | 23× | 28× |
+| Ores | 3.101 s | 0.177 s | 0.179 s | 18× | 17× |
+| Fastest Reset | 16.727 s | 0.606 s | 0.525 s | 28× | 32× |
+| Dinosaur | 44.784 s | 0.150 s | 0.126 s | 299× | 355× |
+
+The geometric mean is **40× faster than vanilla**, or **46×** for the PGO build. The execution phase alone, excluding startup, gives 41× and 47×. Each simulator run is recorded in [benchmarks.json](benchmarks.json).
+
+### Throughput by route
+
 These figures were measured on a Ryzen 7 5800X under WSL2, with seven cores exposed, at commit `bed54ea`. The default build comes from `cargo build --release`. The profile-guided (PGO) build was trained on one seed each of the Carrots, Maze, Pumpkins, Fastest Reset and Sunflowers routes, the same steps [`tools/pgo_build.py`](usage.md#build-a-faster-binary) runs.
 
 Each route ran consecutive seeds from seed 1 on one worker pinned to one core, with the game's normal OS entropy. Wall time per seed is the median of three runs and includes process startup and loading the game data. Every seed met its goal.

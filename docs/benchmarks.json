@@ -1287,5 +1287,406 @@
    "seeds": 500,
    "wall_seconds": 0.31083
   }
- ]
+ ],
+ "vanilla_comparison": {
+  "vanilla": {
+   "source": "game Core/Utils DLLs headless under the game's Unity Mono on Windows, one pinned logical CPU, Steam build 26732695, 2026-11-19, median of three fresh processes",
+   "wall_seconds_median": {
+    "module_reads": 2.156,
+    "hay": 2.701,
+    "ores": 3.101,
+    "fastest_reset": 16.727,
+    "dinosaur": 44.784
+   },
+   "execution_seconds_median": {
+    "module_reads": 1.792,
+    "hay": 2.286,
+    "ores": 2.553,
+    "fastest_reset": 16.142,
+    "dinosaur": 44.176
+   }
+  },
+  "simulator_runs": {
+   "module_reads": {
+    "plain": [
+     {
+      "wall_seconds": 0.07655,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.006922,
+      "execution_wall_seconds": 0.063168,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.06797,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.003756,
+      "execution_wall_seconds": 0.061307,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.068061,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.003919,
+      "execution_wall_seconds": 0.061374,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.067418,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.003647,
+      "execution_wall_seconds": 0.061227,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.069502,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.003616,
+      "execution_wall_seconds": 0.063332,
+      "includes_checkpoint_overhead": true
+     }
+    ],
+    "pgo": [
+     {
+      "wall_seconds": 0.062987,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.003644,
+      "execution_wall_seconds": 0.051473,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.058325,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.003705,
+      "execution_wall_seconds": 0.052092,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.058205,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.003726,
+      "execution_wall_seconds": 0.051782,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.05774,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.003699,
+      "execution_wall_seconds": 0.051546,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.05786,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.003561,
+      "execution_wall_seconds": 0.051744,
+      "includes_checkpoint_overhead": true
+     }
+    ]
+   },
+   "hay": {
+    "plain": [
+     {
+      "wall_seconds": 0.124338,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.010672,
+      "execution_wall_seconds": 0.108402,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.116835,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.008095,
+      "execution_wall_seconds": 0.103336,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.116725,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.008172,
+      "execution_wall_seconds": 0.10353,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.116727,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.008161,
+      "execution_wall_seconds": 0.103467,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.11976,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.007939,
+      "execution_wall_seconds": 0.106656,
+      "includes_checkpoint_overhead": true
+     }
+    ],
+    "pgo": [
+     {
+      "wall_seconds": 0.097023,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.007838,
+      "execution_wall_seconds": 0.083989,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.098148,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.007894,
+      "execution_wall_seconds": 0.084642,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.097464,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.008223,
+      "execution_wall_seconds": 0.084068,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.097798,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.008223,
+      "execution_wall_seconds": 0.083836,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.097543,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.007842,
+      "execution_wall_seconds": 0.08425,
+      "includes_checkpoint_overhead": true
+     }
+    ]
+   },
+   "ores": {
+    "plain": [
+     {
+      "wall_seconds": 0.204761,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.014205,
+      "execution_wall_seconds": 0.170411,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.177013,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.010131,
+      "execution_wall_seconds": 0.145677,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.182877,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.010238,
+      "execution_wall_seconds": 0.1525,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.176924,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.010254,
+      "execution_wall_seconds": 0.146351,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.175235,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.009889,
+      "execution_wall_seconds": 0.146142,
+      "includes_checkpoint_overhead": true
+     }
+    ],
+    "pgo": [
+     {
+      "wall_seconds": 0.178859,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.010347,
+      "execution_wall_seconds": 0.148942,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.19508,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.009827,
+      "execution_wall_seconds": 0.165652,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.179085,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.010375,
+      "execution_wall_seconds": 0.148901,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.179154,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.010521,
+      "execution_wall_seconds": 0.148781,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.180911,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.010358,
+      "execution_wall_seconds": 0.150684,
+      "includes_checkpoint_overhead": true
+     }
+    ]
+   },
+   "fastest_reset": {
+    "plain": [
+     {
+      "wall_seconds": 0.606225,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.00505,
+      "execution_wall_seconds": 0.596948,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.598966,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.004691,
+      "execution_wall_seconds": 0.589934,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.609906,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.004694,
+      "execution_wall_seconds": 0.601119,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.617345,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.004545,
+      "execution_wall_seconds": 0.608536,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.599782,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.004967,
+      "execution_wall_seconds": 0.590744,
+      "includes_checkpoint_overhead": true
+     }
+    ],
+    "pgo": [
+     {
+      "wall_seconds": 0.525024,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.004705,
+      "execution_wall_seconds": 0.516305,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.525297,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.004544,
+      "execution_wall_seconds": 0.516437,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.541204,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.004539,
+      "execution_wall_seconds": 0.532514,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.524223,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.00482,
+      "execution_wall_seconds": 0.51543,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.523518,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.00472,
+      "execution_wall_seconds": 0.514883,
+      "includes_checkpoint_overhead": true
+     }
+    ]
+   },
+   "dinosaur": {
+    "plain": [
+     {
+      "wall_seconds": 0.150213,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.02142,
+      "execution_wall_seconds": 0.12351,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.149583,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.022223,
+      "execution_wall_seconds": 0.122276,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.151197,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.020628,
+      "execution_wall_seconds": 0.125538,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.147176,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.020748,
+      "execution_wall_seconds": 0.121415,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.147934,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.020441,
+      "execution_wall_seconds": 0.12241,
+      "includes_checkpoint_overhead": true
+     }
+    ],
+    "pgo": [
+     {
+      "wall_seconds": 0.125649,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.019612,
+      "execution_wall_seconds": 0.100775,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.125597,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.019975,
+      "execution_wall_seconds": 0.100545,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.126321,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.019375,
+      "execution_wall_seconds": 0.101465,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.126205,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.019618,
+      "execution_wall_seconds": 0.101442,
+      "includes_checkpoint_overhead": true
+     },
+     {
+      "wall_seconds": 0.12774,
+      "matches_vanilla": true,
+      "initialization_wall_seconds": 0.019878,
+      "execution_wall_seconds": 0.102764,
+      "includes_checkpoint_overhead": true
+     }
+    ]
+   }
+  }
+ }
 }
