@@ -2,6 +2,7 @@
 //! Crop entropy is shared at refill boundaries, matching the headless fixture's
 //! single provider; simulation streams remain SHA-derived System.Random streams.
 use crate::{numeric::mono_i32, random::MonoRandom};
+use chacha20::cipher::{KeyIvInit, StreamCipher};
 use sha2::{Digest, Sha256};
 use std::{
     fmt,
@@ -34,112 +35,24 @@ pub enum EntropyKind {
 /// Native entropy is generated in blocks this large (whole 64-byte blocks).
 const NATIVE_POOL_BYTES: usize = 4096;
 
-/// Generator for native entropy: one OS read keys a ChaCha8 stream (the
-/// generator behind `rand`'s ChaCha8Rng), so blocks need no system call and
-/// no kernel copy.
+/// Generator for native entropy: one OS read keys a ChaCha8 keystream, so
+/// blocks need no system call and no kernel copy. The cipher picks its AVX2
+/// or SSE2 backend at run time. Native runs are not reproducible anyway, so
+/// only the quality of the stream matters, not its layout.
 struct NativeGenerator {
-    key: [u32; 8],
-    counter: u64,
-    nonce: [u32; 2],
+    cipher: chacha20::ChaCha8,
 }
 impl NativeGenerator {
     fn from_os() -> Result<Self> {
-        let mut bytes = [0_u8; 32];
-        getrandom::fill(&mut bytes).map_err(|error| StreamError::Entropy(error.to_string()))?;
-        let mut key = [0_u32; 8];
-        for (word, chunk) in key.iter_mut().zip(bytes.as_chunks::<4>().0) {
-            *word = u32::from_le_bytes(*chunk);
-        }
+        let mut key = [0_u8; 32];
+        getrandom::fill(&mut key).map_err(|error| StreamError::Entropy(error.to_string()))?;
         Ok(Self {
-            key,
-            counter: 0,
-            nonce: [0; 2],
+            cipher: chacha20::ChaCha8::new(&key.into(), &[0_u8; 12].into()),
         })
     }
-    /// The next 64-byte block.
-    fn block<const ROUNDS: usize>(&mut self, output: &mut [u8; 64]) {
-        let initial = [
-            0x6170_7865,
-            0x3320_646e,
-            0x7962_2d32,
-            0x6b20_6574,
-            self.key[0],
-            self.key[1],
-            self.key[2],
-            self.key[3],
-            self.key[4],
-            self.key[5],
-            self.key[6],
-            self.key[7],
-            self.counter as u32,
-            (self.counter >> 32) as u32,
-            self.nonce[0],
-            self.nonce[1],
-        ];
-        self.counter = self.counter.wrapping_add(1);
-        let [
-            mut x0,
-            mut x1,
-            mut x2,
-            mut x3,
-            mut x4,
-            mut x5,
-            mut x6,
-            mut x7,
-            mut x8,
-            mut x9,
-            mut x10,
-            mut x11,
-            mut x12,
-            mut x13,
-            mut x14,
-            mut x15,
-        ] = initial;
-        macro_rules! quarter {
-            ($a:ident, $b:ident, $c:ident, $d:ident) => {
-                $a = $a.wrapping_add($b);
-                $d = ($d ^ $a).rotate_left(16);
-                $c = $c.wrapping_add($d);
-                $b = ($b ^ $c).rotate_left(12);
-                $a = $a.wrapping_add($b);
-                $d = ($d ^ $a).rotate_left(8);
-                $c = $c.wrapping_add($d);
-                $b = ($b ^ $c).rotate_left(7);
-            };
-        }
-        for _ in 0..ROUNDS / 2 {
-            quarter!(x0, x4, x8, x12);
-            quarter!(x1, x5, x9, x13);
-            quarter!(x2, x6, x10, x14);
-            quarter!(x3, x7, x11, x15);
-            quarter!(x0, x5, x10, x15);
-            quarter!(x1, x6, x11, x12);
-            quarter!(x2, x7, x8, x13);
-            quarter!(x3, x4, x9, x14);
-        }
-        let words = [
-            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15,
-        ];
-        for ((bytes, word), start) in output
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(words)
-            .zip(initial)
-        {
-            *bytes = word.wrapping_add(start).to_le_bytes();
-        }
-    }
     fn fill(&mut self, output: &mut [u8]) {
-        let (blocks, rest) = output.as_chunks_mut::<64>();
-        for block in blocks {
-            self.block::<8>(block);
-        }
-        if !rest.is_empty() {
-            let mut block = [0_u8; 64];
-            self.block::<8>(&mut block);
-            rest.copy_from_slice(&block[..rest.len()]);
-        }
+        output.fill(0);
+        self.cipher.apply_keystream(output);
     }
 }
 
@@ -230,10 +143,9 @@ impl Entropy {
                 let (head, rest) = output.split_at_mut(take);
                 head.copy_from_slice(&pool[*position..*position + take]);
                 *position += take;
-                let (blocks, tail) = rest.as_chunks_mut::<64>();
-                for block in blocks {
-                    generator.block::<8>(block);
-                }
+                let whole = rest.len() / 64 * 64;
+                let (blocks, tail) = rest.split_at_mut(whole);
+                generator.fill(blocks);
                 if !tail.is_empty() {
                     pool.resize(NATIVE_POOL_BYTES, 0);
                     generator.fill(pool);
@@ -628,35 +540,7 @@ impl WorldRandoms {
 mod tests {
     use super::*;
     #[test]
-    fn native_generator_core_matches_rfc_7539_block() {
-        // RFC 7539 2.3.2: key 00..1f, block counter 1, nonce 00000009 0000004a 00000000.
-        let mut key = [0_u32; 8];
-        for (index, word) in key.iter_mut().enumerate() {
-            let base = 4 * index as u8;
-            *word = u32::from_le_bytes([base, base + 1, base + 2, base + 3]);
-        }
-        let mut generator = NativeGenerator {
-            key,
-            counter: 1 | (0x0900_0000_u64 << 32),
-            nonce: [0x4a00_0000, 0],
-        };
-        let mut output = [0_u8; 64];
-        generator.block::<20>(&mut output);
-        let expected_start = [
-            0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15, 0x50, 0x0f, 0xdd, 0x1f, 0xa3, 0x20,
-            0x71, 0xc4,
-        ];
-        let expected_end = [
-            0xb5, 0x12, 0x9c, 0xd1, 0xde, 0x16, 0x4e, 0xb9, 0xcb, 0xd0, 0x83, 0xe8, 0xa2, 0x50,
-            0x3c, 0x4e,
-        ];
-        assert_eq!(output[..16], expected_start);
-        assert_eq!(output[48..64], expected_end);
-        assert_eq!(generator.counter, 2 | (0x0900_0000_u64 << 32));
-        // A partial block still consumes its counter.
-        let mut partial = [0_u8; 40];
-        generator.fill(&mut partial);
-        assert_eq!(generator.counter, 3 | (0x0900_0000_u64 << 32));
+    fn native_entropy_streams_differ() {
         let entropy = Entropy::native();
         let (mut a, mut b) = ([0_u8; 64], [0_u8; 64]);
         entropy.fill(&mut a).unwrap();
