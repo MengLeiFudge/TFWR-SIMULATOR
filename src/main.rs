@@ -13,6 +13,14 @@ mod extract;
 mod ui;
 
 fn main() -> ExitCode {
+    // Release builds abort on panic. Exit with the code an unwinding panic
+    // gives instead, so a closed pipe (`tfwr-sim ... | head`) or a bug does
+    // not raise SIGABRT and leave a core dump.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        std::process::exit(101);
+    }));
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [command, assets, binding, request, count, options @ ..] if command == "run-batch" => {
