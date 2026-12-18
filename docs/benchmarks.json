@@ -1,599 +1,1291 @@
 {
-  "runtime_pairs": [
-    {
-      "case": "module_reads",
-      "engine": "baseline",
-      "repeat": 0,
-      "wall_seconds": 0.10172161800073809,
-      "initialization_wall_seconds": 0.008764597,
-      "execution_wall_seconds": 0.086525604,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "module_reads",
-      "engine": "candidate",
-      "repeat": 0,
-      "wall_seconds": 0.09058530300171697,
-      "initialization_wall_seconds": 0.008992486,
-      "execution_wall_seconds": 0.077663763,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "hay",
-      "engine": "candidate",
-      "repeat": 0,
-      "wall_seconds": 0.2271321740008716,
-      "initialization_wall_seconds": 0.015539375,
-      "execution_wall_seconds": 0.202306365,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "hay",
-      "engine": "baseline",
-      "repeat": 0,
-      "wall_seconds": 0.22844196999722044,
-      "initialization_wall_seconds": 0.015500059,
-      "execution_wall_seconds": 0.202166767,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "ores",
-      "engine": "baseline",
-      "repeat": 0,
-      "wall_seconds": 0.33344287300133146,
-      "initialization_wall_seconds": 0.021752975,
-      "execution_wall_seconds": 0.266060591,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "ores",
-      "engine": "candidate",
-      "repeat": 0,
-      "wall_seconds": 0.30209438699966995,
-      "initialization_wall_seconds": 0.022490035,
-      "execution_wall_seconds": 0.236684641,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "fastest_reset",
-      "engine": "candidate",
-      "repeat": 0,
-      "wall_seconds": 0.9091627160014468,
-      "initialization_wall_seconds": 0.010256452,
-      "execution_wall_seconds": 0.890198378,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "fastest_reset",
-      "engine": "baseline",
-      "repeat": 0,
-      "wall_seconds": 0.9546304639989103,
-      "initialization_wall_seconds": 0.009373543,
-      "execution_wall_seconds": 0.936011111,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "dinosaur",
-      "engine": "baseline",
-      "repeat": 0,
-      "wall_seconds": 1.349049215001287,
-      "initialization_wall_seconds": 0.036540705,
-      "execution_wall_seconds": 1.302100455,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "dinosaur",
-      "engine": "candidate",
-      "repeat": 0,
-      "wall_seconds": 0.3016057329987234,
-      "initialization_wall_seconds": 0.036559178,
-      "execution_wall_seconds": 0.25306267,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "module_reads",
-      "engine": "candidate",
-      "repeat": 1,
-      "wall_seconds": 0.09252540800298448,
-      "initialization_wall_seconds": 0.009152461,
-      "execution_wall_seconds": 0.079849392,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "module_reads",
-      "engine": "baseline",
-      "repeat": 1,
-      "wall_seconds": 0.09533538299729116,
-      "initialization_wall_seconds": 0.008877356,
-      "execution_wall_seconds": 0.083033498,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "hay",
-      "engine": "baseline",
-      "repeat": 1,
-      "wall_seconds": 0.2295387470003334,
-      "initialization_wall_seconds": 0.015718481,
-      "execution_wall_seconds": 0.204121003,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "hay",
-      "engine": "candidate",
-      "repeat": 1,
-      "wall_seconds": 0.23023245300282724,
-      "initialization_wall_seconds": 0.015727611,
-      "execution_wall_seconds": 0.202866823,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "ores",
-      "engine": "candidate",
-      "repeat": 1,
-      "wall_seconds": 0.30263714299871936,
-      "initialization_wall_seconds": 0.022683187,
-      "execution_wall_seconds": 0.238095843,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "ores",
-      "engine": "baseline",
-      "repeat": 1,
-      "wall_seconds": 0.30651398099871585,
-      "initialization_wall_seconds": 0.022934417,
-      "execution_wall_seconds": 0.240320763,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "fastest_reset",
-      "engine": "baseline",
-      "repeat": 1,
-      "wall_seconds": 0.9476967840018915,
-      "initialization_wall_seconds": 0.010501427,
-      "execution_wall_seconds": 0.928519579,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "fastest_reset",
-      "engine": "candidate",
-      "repeat": 1,
-      "wall_seconds": 0.9237541729999066,
-      "initialization_wall_seconds": 0.0095976,
-      "execution_wall_seconds": 0.905167483,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "dinosaur",
-      "engine": "candidate",
-      "repeat": 1,
-      "wall_seconds": 0.293749268999818,
-      "initialization_wall_seconds": 0.036720424,
-      "execution_wall_seconds": 0.245930091,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "dinosaur",
-      "engine": "baseline",
-      "repeat": 1,
-      "wall_seconds": 1.3622545569996873,
-      "initialization_wall_seconds": 0.035962091,
-      "execution_wall_seconds": 1.314860168,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "module_reads",
-      "engine": "baseline",
-      "repeat": 2,
-      "wall_seconds": 0.09514547000071616,
-      "initialization_wall_seconds": 0.009037992,
-      "execution_wall_seconds": 0.08256628,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "module_reads",
-      "engine": "candidate",
-      "repeat": 2,
-      "wall_seconds": 0.09109933599756914,
-      "initialization_wall_seconds": 0.0091234,
-      "execution_wall_seconds": 0.078322892,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "hay",
-      "engine": "candidate",
-      "repeat": 2,
-      "wall_seconds": 0.2309608579998894,
-      "initialization_wall_seconds": 0.016218889,
-      "execution_wall_seconds": 0.203275432,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "hay",
-      "engine": "baseline",
-      "repeat": 2,
-      "wall_seconds": 0.2360460910022084,
-      "initialization_wall_seconds": 0.016277056,
-      "execution_wall_seconds": 0.20823386,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "ores",
-      "engine": "baseline",
-      "repeat": 2,
-      "wall_seconds": 0.3127208010009781,
-      "initialization_wall_seconds": 0.022180439,
-      "execution_wall_seconds": 0.240299348,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "ores",
-      "engine": "candidate",
-      "repeat": 2,
-      "wall_seconds": 0.3090715120015375,
-      "initialization_wall_seconds": 0.023383232,
-      "execution_wall_seconds": 0.244051288,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "fastest_reset",
-      "engine": "candidate",
-      "repeat": 2,
-      "wall_seconds": 0.9422024809973664,
-      "initialization_wall_seconds": 0.010583295,
-      "execution_wall_seconds": 0.922465565,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "fastest_reset",
-      "engine": "baseline",
-      "repeat": 2,
-      "wall_seconds": 0.9531463640014408,
-      "initialization_wall_seconds": 0.010547228,
-      "execution_wall_seconds": 0.933115526,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "dinosaur",
-      "engine": "baseline",
-      "repeat": 2,
-      "wall_seconds": 1.3646167860024434,
-      "initialization_wall_seconds": 0.036315956,
-      "execution_wall_seconds": 1.3161916900000001,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "dinosaur",
-      "engine": "candidate",
-      "repeat": 2,
-      "wall_seconds": 0.2950027280021459,
-      "initialization_wall_seconds": 0.036411962,
-      "execution_wall_seconds": 0.247712754,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "module_reads",
-      "engine": "candidate",
-      "repeat": 3,
-      "wall_seconds": 0.09039395599756972,
-      "initialization_wall_seconds": 0.008934191,
-      "execution_wall_seconds": 0.077614299,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "module_reads",
-      "engine": "baseline",
-      "repeat": 3,
-      "wall_seconds": 0.09437916500246502,
-      "initialization_wall_seconds": 0.008823048,
-      "execution_wall_seconds": 0.081970506,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "hay",
-      "engine": "baseline",
-      "repeat": 3,
-      "wall_seconds": 0.23052097599793342,
-      "initialization_wall_seconds": 0.015906715,
-      "execution_wall_seconds": 0.203324262,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "hay",
-      "engine": "candidate",
-      "repeat": 3,
-      "wall_seconds": 0.22803106699939235,
-      "initialization_wall_seconds": 0.016504348,
-      "execution_wall_seconds": 0.201990268,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "ores",
-      "engine": "candidate",
-      "repeat": 3,
-      "wall_seconds": 0.3050418310012901,
-      "initialization_wall_seconds": 0.02247201,
-      "execution_wall_seconds": 0.240324077,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "ores",
-      "engine": "baseline",
-      "repeat": 3,
-      "wall_seconds": 0.3061703750026936,
-      "initialization_wall_seconds": 0.02336155,
-      "execution_wall_seconds": 0.239706337,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "fastest_reset",
-      "engine": "baseline",
-      "repeat": 3,
-      "wall_seconds": 0.9557509689984727,
-      "initialization_wall_seconds": 0.01013303,
-      "execution_wall_seconds": 0.935378995,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "fastest_reset",
-      "engine": "candidate",
-      "repeat": 3,
-      "wall_seconds": 0.9272807189990999,
-      "initialization_wall_seconds": 0.009986942,
-      "execution_wall_seconds": 0.907581309,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "dinosaur",
-      "engine": "candidate",
-      "repeat": 3,
-      "wall_seconds": 0.2947301099993638,
-      "initialization_wall_seconds": 0.037343856,
-      "execution_wall_seconds": 0.246683857,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "dinosaur",
-      "engine": "baseline",
-      "repeat": 3,
-      "wall_seconds": 1.3627091519992973,
-      "initialization_wall_seconds": 0.039946837,
-      "execution_wall_seconds": 1.311693684,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "module_reads",
-      "engine": "baseline",
-      "repeat": 4,
-      "wall_seconds": 0.09639610999875003,
-      "initialization_wall_seconds": 0.00910841,
-      "execution_wall_seconds": 0.083463047,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "module_reads",
-      "engine": "candidate",
-      "repeat": 4,
-      "wall_seconds": 0.10223718600173015,
-      "initialization_wall_seconds": 0.008923399,
-      "execution_wall_seconds": 0.088999188,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "hay",
-      "engine": "candidate",
-      "repeat": 4,
-      "wall_seconds": 0.2279348990014114,
-      "initialization_wall_seconds": 0.015969903,
-      "execution_wall_seconds": 0.200491551,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "hay",
-      "engine": "baseline",
-      "repeat": 4,
-      "wall_seconds": 0.23082978700040258,
-      "initialization_wall_seconds": 0.016023628,
-      "execution_wall_seconds": 0.20292798,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "ores",
-      "engine": "baseline",
-      "repeat": 4,
-      "wall_seconds": 0.30582727000000887,
-      "initialization_wall_seconds": 0.022284588,
-      "execution_wall_seconds": 0.241319426,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "ores",
-      "engine": "candidate",
-      "repeat": 4,
-      "wall_seconds": 0.30885776200011605,
-      "initialization_wall_seconds": 0.023305685,
-      "execution_wall_seconds": 0.241087358,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "fastest_reset",
-      "engine": "candidate",
-      "repeat": 4,
-      "wall_seconds": 0.9235514140018495,
-      "initialization_wall_seconds": 0.010277918,
-      "execution_wall_seconds": 0.904173974,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "fastest_reset",
-      "engine": "baseline",
-      "repeat": 4,
-      "wall_seconds": 0.954821515999356,
-      "initialization_wall_seconds": 0.009733263,
-      "execution_wall_seconds": 0.935205681,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "dinosaur",
-      "engine": "baseline",
-      "repeat": 4,
-      "wall_seconds": 1.3557676240016008,
-      "initialization_wall_seconds": 0.036912717,
-      "execution_wall_seconds": 1.307627839,
-      "includes_checkpoint_overhead": true
-    },
-    {
-      "case": "dinosaur",
-      "engine": "candidate",
-      "repeat": 4,
-      "wall_seconds": 0.298161271999561,
-      "initialization_wall_seconds": 0.03633722,
-      "execution_wall_seconds": 0.249989683,
-      "includes_checkpoint_overhead": true
-    }
-  ],
-  "batch_trials": [
-    {
-      "engine": "baseline",
-      "jobs": 1,
-      "repeat": 0,
-      "wall_seconds": 3.9452204589979374,
-      "engine_wall_seconds": 3.933457606
-    },
-    {
-      "engine": "candidate",
-      "jobs": 1,
-      "repeat": 0,
-      "wall_seconds": 3.8281203379992803,
-      "engine_wall_seconds": 3.81779336
-    },
-    {
-      "engine": "candidate",
-      "jobs": 2,
-      "repeat": 0,
-      "wall_seconds": 1.9910569690000557,
-      "engine_wall_seconds": 1.981509468
-    },
-    {
-      "engine": "candidate",
-      "jobs": 4,
-      "repeat": 0,
-      "wall_seconds": 1.1454280770012701,
-      "engine_wall_seconds": 1.132854824
-    },
-    {
-      "engine": "candidate",
-      "jobs": 7,
-      "repeat": 0,
-      "wall_seconds": 0.8771895520003454,
-      "engine_wall_seconds": 0.866174302
-    },
-    {
-      "engine": "candidate",
-      "jobs": 7,
-      "repeat": 1,
-      "wall_seconds": 0.7841484259988647,
-      "engine_wall_seconds": 0.773457048
-    },
-    {
-      "engine": "candidate",
-      "jobs": 4,
-      "repeat": 1,
-      "wall_seconds": 1.0989451220011688,
-      "engine_wall_seconds": 1.088385387
-    },
-    {
-      "engine": "candidate",
-      "jobs": 2,
-      "repeat": 1,
-      "wall_seconds": 2.0046965129986347,
-      "engine_wall_seconds": 1.995106584
-    },
-    {
-      "engine": "candidate",
-      "jobs": 1,
-      "repeat": 1,
-      "wall_seconds": 3.821926935001102,
-      "engine_wall_seconds": 3.8120281670000002
-    },
-    {
-      "engine": "baseline",
-      "jobs": 1,
-      "repeat": 1,
-      "wall_seconds": 3.876469511000323,
-      "engine_wall_seconds": 3.865984639
-    },
-    {
-      "engine": "baseline",
-      "jobs": 1,
-      "repeat": 2,
-      "wall_seconds": 3.8733786119992146,
-      "engine_wall_seconds": 3.862481124
-    },
-    {
-      "engine": "candidate",
-      "jobs": 1,
-      "repeat": 2,
-      "wall_seconds": 3.8790508519996365,
-      "engine_wall_seconds": 3.868331416
-    },
-    {
-      "engine": "candidate",
-      "jobs": 2,
-      "repeat": 2,
-      "wall_seconds": 1.9951135310002428,
-      "engine_wall_seconds": 1.985053056
-    },
-    {
-      "engine": "candidate",
-      "jobs": 4,
-      "repeat": 2,
-      "wall_seconds": 1.1150086430025112,
-      "engine_wall_seconds": 1.103426034
-    },
-    {
-      "engine": "candidate",
-      "jobs": 7,
-      "repeat": 2,
-      "wall_seconds": 0.80630488099996,
-      "engine_wall_seconds": 0.795364677
-    }
-  ],
-  "runtime_medians": {
-    "module_reads": {
-      "baseline": 0.09533538299729116,
-      "candidate": 0.09109933599756914
-    },
-    "hay": {
-      "baseline": 0.23052097599793342,
-      "candidate": 0.22803106699939235
-    },
-    "ores": {
-      "baseline": 0.30651398099871585,
-      "candidate": 0.3050418310012901
-    },
-    "fastest_reset": {
-      "baseline": 0.9546304639989103,
-      "candidate": 0.9237541729999066
-    },
-    "dinosaur": {
-      "baseline": 1.3622545569996873,
-      "candidate": 0.2950027280021459
-    }
+ "machine": "Ryzen 7 5800X, WSL2 Ubuntu 22.04, 7 cores / 14 threads exposed",
+ "commit": "bed54ea",
+ "builds": {
+  "plain": "cargo build --release",
+  "pgo": "profile-guided: an instrumented build trained on one seed each of carrots, maze, pumpkins, fastest_reset and sunflowers, the steps tools/pgo_build.py runs"
+ },
+ "method": "Consecutive seeds from 1 with OS entropy, one worker pinned to one core (workload runs) or N workers on N physical cores (hay_single_batch). wall_seconds is the whole process, including startup and loading the game data.",
+ "runs": [
+  {
+   "kind": "workload",
+   "workload": "cactus",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 20,
+   "wall_seconds": 0.306532,
+   "simulated_seconds_mean": 7.145,
+   "passed": 20
   },
-  "batch_medians": {
-    "baseline-1": 3.876469511000323,
-    "candidate-1": 3.8281203379992803,
-    "candidate-2": 1.9951135310002428,
-    "candidate-4": 1.1150086430025112,
-    "candidate-7": 0.80630488099996
+  {
+   "kind": "workload",
+   "workload": "cactus",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 20,
+   "wall_seconds": 0.260384,
+   "simulated_seconds_mean": 7.163,
+   "passed": 20
   },
-  "context": {
-    "date_utc": "2026-11-25",
-    "game_steam_build": 26732695,
-    "timed_os": "x86-64 Linux under WSL",
-    "cpu": "AMD Ryzen 7 5800X",
-    "candidate_sha256": "4b858b05c6873bdabc964770f310cb94a36648fc250f31ecd2c3ec1dcf1c678d",
-    "baseline_sha256": "9cc604c2274301f0e80ae36edcb3aa1046f676d0b628340de5243cf7fdbdd0aa",
-    "batch_seed_count": 500
+  {
+   "kind": "workload",
+   "workload": "cactus_single",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 100,
+   "wall_seconds": 0.106537,
+   "simulated_seconds_mean": 10.547,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "cactus_single",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 100,
+   "wall_seconds": 0.098323,
+   "simulated_seconds_mean": 10.548,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "carrots",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 5,
+   "wall_seconds": 3.206226,
+   "simulated_seconds_mean": 180.196,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "carrots",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 5,
+   "wall_seconds": 2.932402,
+   "simulated_seconds_mean": 179.949,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "carrots_single",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 100,
+   "wall_seconds": 2.670484,
+   "simulated_seconds_mean": 221.925,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "carrots_single",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 100,
+   "wall_seconds": 2.097179,
+   "simulated_seconds_mean": 221.677,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "dinosaur",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 20,
+   "wall_seconds": 2.201222,
+   "simulated_seconds_mean": 785.098,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "dinosaur",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 20,
+   "wall_seconds": 1.779289,
+   "simulated_seconds_mean": 783.955,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "fastest_reset",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 5,
+   "wall_seconds": 3.518035,
+   "simulated_seconds_mean": 1478.341,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "fastest_reset",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 5,
+   "wall_seconds": 3.099231,
+   "simulated_seconds_mean": 1501.684,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "fastest_underground_reset",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 5,
+   "wall_seconds": 3.096595,
+   "simulated_seconds_mean": 1204.715,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "fastest_underground_reset",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 5,
+   "wall_seconds": 2.841512,
+   "simulated_seconds_mean": 1210.316,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "hay",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 20,
+   "wall_seconds": 1.877669,
+   "simulated_seconds_mean": 107.606,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "hay",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 20,
+   "wall_seconds": 1.537169,
+   "simulated_seconds_mean": 107.733,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "hay_single",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 100,
+   "wall_seconds": 0.374132,
+   "simulated_seconds_mean": 170.863,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "hay_single",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 100,
+   "wall_seconds": 0.294469,
+   "simulated_seconds_mean": 169.872,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "maze",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 5,
+   "wall_seconds": 7.969116,
+   "simulated_seconds_mean": 30.046,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "maze",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 5,
+   "wall_seconds": 7.388649,
+   "simulated_seconds_mean": 29.95,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "maze_single",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 100,
+   "wall_seconds": 1.103922,
+   "simulated_seconds_mean": 107.849,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "maze_single",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 100,
+   "wall_seconds": 0.896159,
+   "simulated_seconds_mean": 107.8,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "pumpkins",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 5,
+   "wall_seconds": 3.914589,
+   "simulated_seconds_mean": 409.707,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "pumpkins",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 5,
+   "wall_seconds": 3.720812,
+   "simulated_seconds_mean": 409.197,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "pumpkins_single",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 100,
+   "wall_seconds": 1.849793,
+   "simulated_seconds_mean": 454.128,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "pumpkins_single",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 100,
+   "wall_seconds": 1.617892,
+   "simulated_seconds_mean": 453.629,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "sunflowers",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 5,
+   "wall_seconds": 2.815178,
+   "simulated_seconds_mean": 170.283,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "sunflowers",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 5,
+   "wall_seconds": 2.497678,
+   "simulated_seconds_mean": 170.169,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "wood",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 5,
+   "wall_seconds": 1.264817,
+   "simulated_seconds_mean": 217.835,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "wood",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 5,
+   "wall_seconds": 1.110314,
+   "simulated_seconds_mean": 217.729,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "wood_single",
+   "build": "plain",
+   "trial": 0,
+   "seeds": 100,
+   "wall_seconds": 1.22619,
+   "simulated_seconds_mean": 237.49,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "wood_single",
+   "build": "pgo",
+   "trial": 0,
+   "seeds": 100,
+   "wall_seconds": 1.092081,
+   "simulated_seconds_mean": 237.541,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "cactus",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 20,
+   "wall_seconds": 0.28989,
+   "simulated_seconds_mean": 7.214,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "cactus",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 20,
+   "wall_seconds": 0.268973,
+   "simulated_seconds_mean": 7.233,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "cactus_single",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 100,
+   "wall_seconds": 0.103452,
+   "simulated_seconds_mean": 10.504,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "cactus_single",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 100,
+   "wall_seconds": 0.092276,
+   "simulated_seconds_mean": 10.553,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "carrots",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 5,
+   "wall_seconds": 3.223346,
+   "simulated_seconds_mean": 180.343,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "carrots",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 5,
+   "wall_seconds": 2.861964,
+   "simulated_seconds_mean": 179.878,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "carrots_single",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 100,
+   "wall_seconds": 2.506057,
+   "simulated_seconds_mean": 221.406,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "carrots_single",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 100,
+   "wall_seconds": 2.119526,
+   "simulated_seconds_mean": 221.733,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "dinosaur",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 20,
+   "wall_seconds": 2.294648,
+   "simulated_seconds_mean": 786.993,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "dinosaur",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 20,
+   "wall_seconds": 1.820065,
+   "simulated_seconds_mean": 789.864,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "fastest_reset",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 5,
+   "wall_seconds": 3.517872,
+   "simulated_seconds_mean": 1482.667,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "fastest_reset",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 5,
+   "wall_seconds": 3.067207,
+   "simulated_seconds_mean": 1485.851,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "fastest_underground_reset",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 5,
+   "wall_seconds": 3.134672,
+   "simulated_seconds_mean": 1217.306,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "fastest_underground_reset",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 5,
+   "wall_seconds": 2.723728,
+   "simulated_seconds_mean": 1198.74,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "hay",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 20,
+   "wall_seconds": 1.888817,
+   "simulated_seconds_mean": 107.518,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "hay",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 20,
+   "wall_seconds": 1.578501,
+   "simulated_seconds_mean": 107.516,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "hay_single",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 100,
+   "wall_seconds": 0.562419,
+   "simulated_seconds_mean": 170.182,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "hay_single",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 100,
+   "wall_seconds": 0.305459,
+   "simulated_seconds_mean": 169.831,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "maze",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 5,
+   "wall_seconds": 8.424366,
+   "simulated_seconds_mean": 29.156,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "maze",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 5,
+   "wall_seconds": 7.707034,
+   "simulated_seconds_mean": 29.957,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "maze_single",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 100,
+   "wall_seconds": 1.070511,
+   "simulated_seconds_mean": 106.729,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "maze_single",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 100,
+   "wall_seconds": 0.93504,
+   "simulated_seconds_mean": 107.156,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "pumpkins",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 5,
+   "wall_seconds": 3.943008,
+   "simulated_seconds_mean": 409.952,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "pumpkins",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 5,
+   "wall_seconds": 3.369736,
+   "simulated_seconds_mean": 409.672,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "pumpkins_single",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 100,
+   "wall_seconds": 1.84566,
+   "simulated_seconds_mean": 453.577,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "pumpkins_single",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 100,
+   "wall_seconds": 1.517004,
+   "simulated_seconds_mean": 453.449,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "sunflowers",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 5,
+   "wall_seconds": 2.838806,
+   "simulated_seconds_mean": 169.988,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "sunflowers",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 5,
+   "wall_seconds": 2.477271,
+   "simulated_seconds_mean": 170.924,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "wood",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 5,
+   "wall_seconds": 1.250778,
+   "simulated_seconds_mean": 217.771,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "wood",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 5,
+   "wall_seconds": 1.110487,
+   "simulated_seconds_mean": 218.013,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "wood_single",
+   "build": "plain",
+   "trial": 1,
+   "seeds": 100,
+   "wall_seconds": 1.256684,
+   "simulated_seconds_mean": 237.423,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "wood_single",
+   "build": "pgo",
+   "trial": 1,
+   "seeds": 100,
+   "wall_seconds": 1.109591,
+   "simulated_seconds_mean": 237.894,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "cactus",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 20,
+   "wall_seconds": 0.296649,
+   "simulated_seconds_mean": 7.162,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "cactus",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 20,
+   "wall_seconds": 0.261024,
+   "simulated_seconds_mean": 7.172,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "cactus_single",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 100,
+   "wall_seconds": 0.106358,
+   "simulated_seconds_mean": 10.533,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "cactus_single",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 100,
+   "wall_seconds": 0.092511,
+   "simulated_seconds_mean": 10.542,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "carrots",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 5,
+   "wall_seconds": 3.254862,
+   "simulated_seconds_mean": 180.246,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "carrots",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 5,
+   "wall_seconds": 2.954734,
+   "simulated_seconds_mean": 180.086,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "carrots_single",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 100,
+   "wall_seconds": 2.442848,
+   "simulated_seconds_mean": 221.706,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "carrots_single",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 100,
+   "wall_seconds": 2.03921,
+   "simulated_seconds_mean": 221.66,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "dinosaur",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 20,
+   "wall_seconds": 2.202783,
+   "simulated_seconds_mean": 792.338,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "dinosaur",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 20,
+   "wall_seconds": 1.787877,
+   "simulated_seconds_mean": 784.949,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "fastest_reset",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 5,
+   "wall_seconds": 3.55472,
+   "simulated_seconds_mean": 1488.046,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "fastest_reset",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 5,
+   "wall_seconds": 3.119153,
+   "simulated_seconds_mean": 1481.56,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "fastest_underground_reset",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 5,
+   "wall_seconds": 3.094585,
+   "simulated_seconds_mean": 1211.62,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "fastest_underground_reset",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 5,
+   "wall_seconds": 2.701007,
+   "simulated_seconds_mean": 1197.579,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "hay",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 20,
+   "wall_seconds": 1.947821,
+   "simulated_seconds_mean": 107.555,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "hay",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 20,
+   "wall_seconds": 1.595726,
+   "simulated_seconds_mean": 107.588,
+   "passed": 20
+  },
+  {
+   "kind": "workload",
+   "workload": "hay_single",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 100,
+   "wall_seconds": 0.378869,
+   "simulated_seconds_mean": 170.106,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "hay_single",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 100,
+   "wall_seconds": 0.304997,
+   "simulated_seconds_mean": 170.262,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "maze",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 5,
+   "wall_seconds": 8.728801,
+   "simulated_seconds_mean": 30.467,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "maze",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 5,
+   "wall_seconds": 6.545509,
+   "simulated_seconds_mean": 28.675,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "maze_single",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 100,
+   "wall_seconds": 1.063035,
+   "simulated_seconds_mean": 110.0,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "maze_single",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 100,
+   "wall_seconds": 0.981069,
+   "simulated_seconds_mean": 106.782,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "pumpkins",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 5,
+   "wall_seconds": 4.29022,
+   "simulated_seconds_mean": 410.021,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "pumpkins",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 5,
+   "wall_seconds": 3.441626,
+   "simulated_seconds_mean": 408.472,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "pumpkins_single",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 100,
+   "wall_seconds": 1.845263,
+   "simulated_seconds_mean": 453.557,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "pumpkins_single",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 100,
+   "wall_seconds": 1.555223,
+   "simulated_seconds_mean": 453.896,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "sunflowers",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 5,
+   "wall_seconds": 2.844467,
+   "simulated_seconds_mean": 169.905,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "sunflowers",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 5,
+   "wall_seconds": 2.480576,
+   "simulated_seconds_mean": 170.996,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "wood",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 5,
+   "wall_seconds": 1.282974,
+   "simulated_seconds_mean": 218.276,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "wood",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 5,
+   "wall_seconds": 1.126347,
+   "simulated_seconds_mean": 217.668,
+   "passed": 5
+  },
+  {
+   "kind": "workload",
+   "workload": "wood_single",
+   "build": "plain",
+   "trial": 2,
+   "seeds": 100,
+   "wall_seconds": 1.225313,
+   "simulated_seconds_mean": 237.295,
+   "passed": 100
+  },
+  {
+   "kind": "workload",
+   "workload": "wood_single",
+   "build": "pgo",
+   "trial": 2,
+   "seeds": 100,
+   "wall_seconds": 1.081191,
+   "simulated_seconds_mean": 237.592,
+   "passed": 100
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 1,
+   "trial": 0,
+   "seeds": 500,
+   "wall_seconds": 1.813457
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 1,
+   "trial": 0,
+   "seeds": 500,
+   "wall_seconds": 1.475961
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 2,
+   "trial": 0,
+   "seeds": 500,
+   "wall_seconds": 0.935024
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 2,
+   "trial": 0,
+   "seeds": 500,
+   "wall_seconds": 0.753075
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 4,
+   "trial": 0,
+   "seeds": 500,
+   "wall_seconds": 0.553128
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 4,
+   "trial": 0,
+   "seeds": 500,
+   "wall_seconds": 0.430987
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 7,
+   "trial": 0,
+   "seeds": 500,
+   "wall_seconds": 0.349683
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 7,
+   "trial": 0,
+   "seeds": 500,
+   "wall_seconds": 0.282899
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 1,
+   "trial": 1,
+   "seeds": 500,
+   "wall_seconds": 1.862073
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 1,
+   "trial": 1,
+   "seeds": 500,
+   "wall_seconds": 1.476502
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 2,
+   "trial": 1,
+   "seeds": 500,
+   "wall_seconds": 0.98182
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 2,
+   "trial": 1,
+   "seeds": 500,
+   "wall_seconds": 0.760175
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 4,
+   "trial": 1,
+   "seeds": 500,
+   "wall_seconds": 0.501752
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 4,
+   "trial": 1,
+   "seeds": 500,
+   "wall_seconds": 0.397599
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 7,
+   "trial": 1,
+   "seeds": 500,
+   "wall_seconds": 0.339142
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 7,
+   "trial": 1,
+   "seeds": 500,
+   "wall_seconds": 0.28809
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 1,
+   "trial": 2,
+   "seeds": 500,
+   "wall_seconds": 1.929339
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 1,
+   "trial": 2,
+   "seeds": 500,
+   "wall_seconds": 1.482042
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 2,
+   "trial": 2,
+   "seeds": 500,
+   "wall_seconds": 0.96102
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 2,
+   "trial": 2,
+   "seeds": 500,
+   "wall_seconds": 0.757799
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 4,
+   "trial": 2,
+   "seeds": 500,
+   "wall_seconds": 0.483387
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 4,
+   "trial": 2,
+   "seeds": 500,
+   "wall_seconds": 0.410239
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 7,
+   "trial": 2,
+   "seeds": 500,
+   "wall_seconds": 0.386572
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 7,
+   "trial": 2,
+   "seeds": 500,
+   "wall_seconds": 0.309169
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 1,
+   "trial": 3,
+   "seeds": 500,
+   "wall_seconds": 1.877534
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 1,
+   "trial": 3,
+   "seeds": 500,
+   "wall_seconds": 1.460265
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 2,
+   "trial": 3,
+   "seeds": 500,
+   "wall_seconds": 0.948139
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 2,
+   "trial": 3,
+   "seeds": 500,
+   "wall_seconds": 0.764706
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 4,
+   "trial": 3,
+   "seeds": 500,
+   "wall_seconds": 0.496253
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 4,
+   "trial": 3,
+   "seeds": 500,
+   "wall_seconds": 0.40788
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 7,
+   "trial": 3,
+   "seeds": 500,
+   "wall_seconds": 0.361385
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 7,
+   "trial": 3,
+   "seeds": 500,
+   "wall_seconds": 0.261416
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 1,
+   "trial": 4,
+   "seeds": 500,
+   "wall_seconds": 1.892156
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 1,
+   "trial": 4,
+   "seeds": 500,
+   "wall_seconds": 1.476781
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 2,
+   "trial": 4,
+   "seeds": 500,
+   "wall_seconds": 0.940716
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 2,
+   "trial": 4,
+   "seeds": 500,
+   "wall_seconds": 0.758155
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 4,
+   "trial": 4,
+   "seeds": 500,
+   "wall_seconds": 0.522287
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 4,
+   "trial": 4,
+   "seeds": 500,
+   "wall_seconds": 0.402104
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "plain",
+   "workers": 7,
+   "trial": 4,
+   "seeds": 500,
+   "wall_seconds": 0.369594
+  },
+  {
+   "kind": "hay_single_batch",
+   "build": "pgo",
+   "workers": 7,
+   "trial": 4,
+   "seeds": 500,
+   "wall_seconds": 0.31083
   }
+ ]
 }

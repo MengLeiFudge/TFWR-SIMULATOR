@@ -1,6 +1,6 @@
 # Validation
 
-TFWR-RUST is an unofficial simulator for existing game scripts. The measurements here use Steam build `26732695` and its matching Core, Utils, and asset files.
+TFWR Simulator is an unofficial simulator for existing game scripts. The measurements here use Steam build `26732695` and its matching Core, Utils, and asset files.
 
 ## Gameplay parity
 
@@ -12,28 +12,41 @@ The Rust extractor reproduced all 282 catalogue records in order, including exac
 
 ## Performance
 
-On a Ryzen 7 5800X, five alternating fresh-process runs per workload compared the previous Rust checkout and TFWR-RUST in WSL on one logical CPU. These times include startup and the initial and terminal snapshots.
+These figures were measured on a Ryzen 7 5800X under WSL2, with seven cores exposed, at commit `bed54ea`. The default build comes from `cargo build --release`. The profile-guided (PGO) build was trained on one seed each of the Carrots, Maze, Pumpkins, Fastest Reset and Sunflowers routes, the same steps [`tools/pgo_build.py`](usage.md#build-a-faster-binary) runs.
 
-| Workload | Previous Rust | TFWR-RUST |
-| --- | ---: | ---: |
-| Dynamic module reads and calls | 0.095 s | 0.091 s |
-| Hay | 0.231 s | 0.228 s |
-| Ores | 0.307 s | 0.305 s |
-| Fastest Reset | 0.955 s | 0.924 s |
-| Dinosaur | 1.362 s | 0.295 s |
+Each route ran consecutive seeds from seed 1 on one worker pinned to one core, with the game's normal OS entropy. Wall time per seed is the median of three runs and includes process startup and loading the game data. Every seed met its goal.
 
-Dinosaur was **4.62× faster**. The profiler attributed about 80% of its prior CPU cycles to scanning reachable cells. The flat-grid fast path checks connectivity and free-space availability without traversing the grid in depth-first order. The original traversal order is preserved whenever the script can trigger an apple target choice. The remaining differences in the table are small and may reflect measurement variation.
+| Leaderboard | Seeds | Mean simulated time | Default build | PGO build | Faster than real time (PGO) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cactus | 20 | 7.2 s | 14.8 ms | 13.1 ms | 550× |
+| Cactus Single | 100 | 10.5 s | 1.06 ms | 0.93 ms | 11,400× |
+| Carrots | 5 | 3:00.1 | 645 ms | 586 ms | 307× |
+| Carrots Single | 100 | 3:41.7 | 25.1 ms | 21.0 ms | 10,600× |
+| Dinosaur | 20 | 13:04.9 | 110 ms | 89.4 ms | 8,780× |
+| Fastest Reset | 5 | 24:41.6 | 704 ms | 620 ms | 2,390× |
+| Fastest Underground Reset (Mining DLC) | 5 | 19:57.6 | 619 ms | 545 ms | 2,200× |
+| Hay | 20 | 1:47.6 | 94.4 ms | 78.9 ms | 1,360× |
+| Hay Single | 100 | 2:50.3 | 3.79 ms | 3.05 ms | 55,800× |
+| Maze | 5 | 28.7 s | 1,685 ms | 1,478 ms | 19× |
+| Maze Single | 100 | 1:46.8 | 10.7 ms | 9.35 ms | 11,400× |
+| Pumpkins | 5 | 6:48.5 | 789 ms | 688 ms | 593× |
+| Pumpkins Single | 100 | 7:33.9 | 18.5 ms | 15.6 ms | 29,200× |
+| Sunflowers | 5 | 2:51.0 | 568 ms | 496 ms | 345× |
+| Wood | 5 | 3:37.7 | 253 ms | 222 ms | 980× |
+| Wood Single | 100 | 3:57.6 | 12.3 ms | 10.9 ms | 21,800× |
 
-Three trials each ran 500 consecutive Hay Single seeds through the normal batch command. Every seed met the goal and finished with one drone. Multicore runs were limited to seven physical cores available to WSL. The wall times include preparation, simulation, and writing the report.
+Maze is the slowest relative to the game. That route regenerates a full-size maze about every 5 ms of game time, about 5,500 mazes per run. Every maze cell sets an entity, draws random numbers and schedules a growth timer, and stopped timers stay in the game's timer heap because they decide the order of timers due at the same instant.
 
-| Workers | Median wall time | Runs per second |
-| ---: | ---: | ---: |
-| 1 | 3.828 s | 131 |
-| 2 | 1.995 s | 251 |
-| 4 | 1.115 s | 448 |
-| 7 | 0.806 s | 620 |
+Five runs each of 500 consecutive Hay Single seeds measured batch throughput. Each worker had its own physical core. Wall times are medians and include preparation and the report.
 
-The seven-worker batch took **4.75× less time** than the one-worker batch. A single simulation retains the ordered scheduler. [Per-run measurements](benchmarks.json)
+| Workers | Default build | Runs per second | PGO build | Runs per second |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.878 s | 266 | 1.477 s | 339 |
+| 2 | 0.948 s | 527 | 0.758 s | 659 |
+| 4 | 0.502 s | 997 | 0.408 s | 1,226 |
+| 7 | 0.361 s | 1,384 | 0.288 s | 1,736 |
+
+Seven workers finished the batch **5.2× faster** than one. Each simulation runs on one thread with the game's ordered scheduler, so extra workers speed up batches, not single runs. [Per-run measurements](benchmarks.json)
 
 ## Local checks
 
