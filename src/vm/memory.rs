@@ -146,46 +146,45 @@ impl ScopeCloner for ScopeCopies<'_> {
             .scopes
             .get(id as usize)
             .filter(|scope| scope.live)
-            .cloned()
             .ok_or_else(|| ValueError::new("error_invalid_scope_handle"))?;
-        let fields = if source.fields == NO_STORE {
+        let (source_fields, source_parent) = (source.fields, source.parent);
+        let local_count = source.locals.len();
+        let copy = Scope {
+            fields: NO_STORE,
+            locals: vec![],
+            parent: None,
+            function: source.function,
+            call_site: source.call_site,
+            live: source.live,
+            generation: source.generation,
+        };
+        let fields = if source_fields == NO_STORE {
             heap.count_allocation();
             NO_STORE
         } else {
             heap.new_store()
         };
-        let target = allocate_scope(
-            self.scopes,
-            self.free,
-            Scope {
-                fields,
-                locals: vec![],
-                parent: None,
-                ..source.clone()
-            },
-        );
+        let target = allocate_scope(self.scopes, self.free, Scope { fields, ..copy });
         copies.scopes.insert(id, target);
-        let parent = source
-            .parent
+        let parent = source_parent
             .map(|parent| self.copy_scope(parent, heap, copies))
             .transpose()?;
         self.scopes[target as usize].parent = parent;
         // Scope.DeepCopy allocates its own vars dictionary without registering
         // that dictionary in the native copy map. Module dictionaries do register.
-        if source.fields == NO_STORE {
-            let mut locals = Vec::with_capacity(source.locals.len());
-            for local in &source.locals {
+        if source_fields == NO_STORE {
+            // Copying writes only to new scopes, so the source is read in place.
+            let mut locals = Vec::with_capacity(local_count);
+            for position in 0..local_count {
+                let Local { value, is_static } = self.scopes[id as usize].locals[position];
                 locals.push(Local {
-                    value: heap.deep_copy_with(local.value, copies, self)?,
-                    is_static: local.is_static,
+                    value: heap.deep_copy_with(value, copies, self)?,
+                    is_static,
                 });
             }
             self.scopes[target as usize].locals = locals;
         } else {
-            for binding in heap.store(source.fields).fields.clone() {
-                let value = heap.deep_copy_with(binding.value, copies, self)?;
-                heap.store_set_symbol(fields, binding.symbol, value, binding.is_static);
-            }
+            heap.copy_bindings_with(source_fields, fields, copies, self)?;
         }
         Ok(target)
     }
@@ -231,7 +230,8 @@ impl Vm {
     /// Copy a group of drone roots with one map, retaining aliases and cycles
     /// across argument, closure and module boundaries.
     pub fn copy_values(&mut self, values: &[Value]) -> Result<Vec<Value>> {
-        let mut copies = CloneMap::default();
+        let copies = &mut self.clone_map;
+        copies.clear();
         let mut scopes = ScopeCopies {
             scopes: &mut self.scopes,
             free: &mut self.free_scopes,
@@ -242,7 +242,7 @@ impl Vm {
         };
         values
             .iter()
-            .map(|value| self.heap.deep_copy_with(*value, &mut copies, &mut scopes))
+            .map(|value| self.heap.deep_copy_with(*value, copies, &mut scopes))
             .collect()
     }
     pub fn collect<'a>(

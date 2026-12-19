@@ -408,6 +408,8 @@ pub struct Vm {
     /// use. Set before loading any code. Defaults to eager compilation.
     pub defer_functions: bool,
     cache: CodeCache,
+    /// Kept between copies so its maps keep their capacity.
+    clone_map: value::CloneMap,
 }
 
 struct LeaderboardCode {
@@ -611,6 +613,7 @@ impl Vm {
             observe_nodes: false,
             defer_functions: false,
             cache: CodeCache::default(),
+            clone_map: value::CloneMap::default(),
         }
     }
     /// Reuses code an earlier run on this thread parsed and compiled. Call

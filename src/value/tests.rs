@@ -211,3 +211,159 @@ fn ground_name_hash_and_managed_identity_tuple_hash_are_distinct() {
     assert_eq!(heap.count(tuple_set).unwrap(), 32);
     assert_eq!(std::mem::size_of::<Value>(), 16);
 }
+
+/// What copying a table did before it was built in one pass: a new table,
+/// then one `dict_insert` or `set_insert` per live entry in slot order. The
+/// keys and values used with it copy as themselves (Null fails), so the two
+/// tables can be compared directly.
+fn reinserted(heap: &mut Heap, source: Value) -> (String, Option<&'static str>) {
+    let state = heap.table_snapshot_v1(source).unwrap();
+    let target = if state.is_set { heap.set() } else { heap.dict() };
+    let mut failure = None;
+    for entry in state.entries.into_iter().flatten() {
+        let null = matches!(entry.key, Value::Null)
+            || (!state.is_set && matches!(entry.value, Value::Null));
+        let result = if null {
+            Err(ValueError::new("NullReferenceException"))
+        } else if state.is_set {
+            heap.set_insert(target, entry.key).map(drop)
+        } else {
+            heap.dict_insert(target, entry.key, entry.value)
+        };
+        if let Err(error) = result {
+            failure = Some(error.key);
+            break;
+        }
+    }
+    (
+        format!("{:?}", heap.table_snapshot_v1(target).unwrap()),
+        failure,
+    )
+}
+fn copied(heap: &mut Heap, source: Value) -> (String, Option<&'static str>) {
+    let mut copies = CloneMap::default();
+    let failure = heap.deep_copy(source, &mut copies).err().map(|error| error.key);
+    let target = Value::Object(copies.objects[&source.object().unwrap()]);
+    (
+        format!("{:?}", heap.table_snapshot_v1(target).unwrap()),
+        failure,
+    )
+}
+
+#[test]
+fn table_copies_match_reinserting_every_entry() {
+    let mut heap = Heap::new();
+    // Same hash as 1.0 but a different number, and NaN, which never equals
+    // itself: both make inserts compare keys whose hashes are equal.
+    let near_one = Value::Number(f64::from_bits(0x3FF0_0000));
+    let text = heap.string("shared");
+    let mut checked = 0;
+    for set in [false, true] {
+        for size in 0..90 {
+            for removals in [false, true] {
+                let table = if set { heap.set() } else { heap.dict() };
+                let mut keys = vec![];
+                for i in 0..size {
+                    let key = match i % 11 {
+                        3 => Value::Number(f64::NAN),
+                        5 => Value::Number(1.0),
+                        7 => near_one,
+                        9 => text,
+                        _ => Value::Number(i as f64 * 0.5),
+                    };
+                    keys.push(key);
+                    if set {
+                        heap.set_insert(table, key).unwrap();
+                    } else {
+                        heap.dict_insert(table, key, Value::Number(i as f64)).unwrap();
+                    }
+                }
+                if removals {
+                    // Holes, then reused slots: slot order is no longer the
+                    // order the keys went in, and a set can empty and clear.
+                    for key in keys.iter().step_by(3) {
+                        heap.table_remove(table, *key).unwrap();
+                    }
+                    for i in 0..size / 4 {
+                        let key = Value::Number(1000.0 + i as f64);
+                        if set {
+                            heap.set_insert(table, key).unwrap();
+                        } else {
+                            heap.dict_insert(table, key, Value::None).unwrap();
+                        }
+                    }
+                }
+                assert_eq!(copied(&mut heap, table), reinserted(&mut heap, table));
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 360);
+}
+
+#[test]
+fn table_copy_that_fails_partway_keeps_the_entries_before_it() {
+    let mut heap = Heap::new();
+    for size in [1, 2, 3, 4, 8, 17, 40] {
+        for failing in 0..size {
+            let dict = heap.dict();
+            for i in 0..size {
+                let value = if i == failing {
+                    Value::Null
+                } else {
+                    Value::Number(i as f64)
+                };
+                heap.dict_insert(dict, Value::Number(i as f64), value).unwrap();
+            }
+            let copy = copied(&mut heap, dict);
+            assert_eq!(copy.1, Some("NullReferenceException"));
+            assert_eq!(copy, reinserted(&mut heap, dict));
+        }
+    }
+}
+
+#[test]
+fn table_copy_merges_keys_a_snapshot_held_twice() {
+    // A snapshot can hold equal keys in two slots. Reinserting merges them:
+    // a dict keeps the later value, a set the first key, in fewer buckets.
+    let mut heap = Heap::new();
+    for set in [false, true] {
+        let table = if set { heap.set() } else { heap.dict() };
+        let hash = number_hash(1.0) & i32::MAX;
+        let mut buckets = vec![None; 7];
+        buckets[hash as usize % 7] = Some(3);
+        let entry = |key: f64, value: f64, next| {
+            Some(TableEntryV1 {
+                key: Value::Number(key),
+                value: if set { Value::None } else { Value::Number(value) },
+                hash: number_hash(key) & i32::MAX,
+                next,
+            })
+        };
+        let mut entries = vec![entry(2.0, 0.0, None), entry(1.0, 1.0, None), entry(3.0, 0.0, None)];
+        entries.push(entry(1.0, 2.0, Some(1)));
+        for (index, slot) in entries.iter_mut().enumerate().take(3) {
+            let bucket = slot.as_ref().unwrap().hash as usize % 7;
+            if index != 1 {
+                slot.as_mut().unwrap().next = buckets[bucket];
+                buckets[bucket] = Some(index);
+            }
+        }
+        heap.import_table_v1(
+            table,
+            TableSnapshotV1 {
+                format_version: 1,
+                entries,
+                buckets,
+                free: vec![],
+                count: 4,
+                version: 9,
+                is_set: set,
+            },
+        )
+        .unwrap();
+        let copy = copied(&mut heap, table);
+        assert_eq!(copy, reinserted(&mut heap, table));
+        assert!(copy.0.contains("count: 3"), "{}", copy.0);
+    }
+}

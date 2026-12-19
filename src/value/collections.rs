@@ -46,11 +46,26 @@ impl Table {
         }
     }
     fn resize(&mut self) {
-        let capacity = prime(if self.buckets.is_empty() {
+        self.rebucket(prime(if self.buckets.is_empty() {
             3
         } else {
             self.entries.len() * 2
-        });
+        }));
+    }
+    /// The bucket count after `entries` inserts into a new table with no
+    /// removals: `insert_new` grows when the entries fill the buckets.
+    pub(super) fn grown_capacity(entries: usize) -> usize {
+        if entries == 0 {
+            return 0;
+        }
+        let mut capacity = prime(3);
+        while entries > capacity {
+            capacity = prime(capacity * 2);
+        }
+        capacity
+    }
+    /// Chains every entry, in slot order, into `capacity` new buckets.
+    pub(super) fn rebucket(&mut self, capacity: usize) {
         self.buckets = vec![None; capacity];
         for (index, entry) in self.entries.iter_mut().enumerate() {
             if let Some(entry) = entry {
@@ -59,6 +74,20 @@ impl Table {
                 self.buckets[bucket] = Some(index);
             }
         }
+    }
+    /// Appends an entry without growing. The caller has sized the buckets
+    /// and the table has no free slots.
+    pub(super) fn push_entry(&mut self, key: Value, value: Value, hash: i32) {
+        let index = self.entries.len();
+        let bucket = hash as usize % self.buckets.len();
+        self.entries.push(Some(Entry {
+            key,
+            value,
+            hash,
+            next: self.buckets[bucket],
+        }));
+        self.buckets[bucket] = Some(index);
+        self.count += 1;
     }
     fn insert_new(&mut self, key: Value, value: Value, hash: i32) {
         if self.buckets.is_empty()

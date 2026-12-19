@@ -8,6 +8,15 @@ pub struct CloneMap {
     pub scopes: FxHashMap<u32, u32>,
     pub modules: FxHashMap<StoreId, ObjId>,
 }
+impl CloneMap {
+    /// Forgets every copy and keeps the capacity, for the next group.
+    pub fn clear(&mut self) {
+        self.objects.clear();
+        self.stores.clear();
+        self.scopes.clear();
+        self.modules.clear();
+    }
+}
 pub trait ScopeCloner {
     fn copy_scope(&mut self, scope: u32, heap: &mut Heap, copies: &mut CloneMap) -> Result<u32>;
     fn copy_implementation(
@@ -44,12 +53,60 @@ impl Heap {
         }
         let target = self.new_store();
         copies.stores.insert(store, target);
-        let fields = self.store(store).fields.clone();
-        for binding in fields {
-            let value = self.deep_copy_with(binding.value, copies, scopes)?;
-            self.store_set_symbol(target, binding.symbol, value, binding.is_static);
-        }
+        self.copy_bindings_with(store, target, copies, scopes)?;
         Ok(target)
+    }
+    /// Fills the new, empty store `target` with copies of `source`'s bindings.
+    /// The result matches one `store_set_symbol` per binding in field order:
+    /// the same fields and index, and a version of one per binding. When a
+    /// copy fails, the bindings copied before it stay, as they would have.
+    /// Copying never reads a namespace that is being filled, so the fields
+    /// are installed once at the end, and a complete copy reuses the source's
+    /// index, whose positions are the same.
+    pub fn copy_bindings_with(
+        &mut self,
+        source: StoreId,
+        target: StoreId,
+        copies: &mut CloneMap,
+        scopes: &mut impl ScopeCloner,
+    ) -> Result<()> {
+        let count = self.store(source).fields.len();
+        let mut fields = Vec::with_capacity(count);
+        let mut failure = None;
+        for position in 0..count {
+            // Copying writes only to new objects and stores, never the source.
+            let binding = &self.store(source).fields[position];
+            let (symbol, value, is_static) = (binding.symbol, binding.value, binding.is_static);
+            match self.deep_copy_with(value, copies, scopes) {
+                Ok(value) => fields.push(Binding {
+                    symbol,
+                    value,
+                    is_static,
+                }),
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        let index = if failure.is_none() {
+            self.store(source).index.clone()
+        } else {
+            fields
+                .iter()
+                .enumerate()
+                .map(|(position, binding)| (binding.symbol, position))
+                .collect()
+        };
+        let store = self.stores[target.0 as usize]
+            .as_mut()
+            .expect("live namespace");
+        debug_assert!(store.fields.is_empty() && store.version == 0);
+        // `version` counts sets, wrapping, from zero.
+        store.version = fields.len() as u32;
+        store.fields = fields;
+        store.index = index;
+        failure.map_or(Ok(()), Err)
     }
     pub fn deep_copy_with(
         &mut self,
@@ -63,10 +120,7 @@ impl Heap {
         let Some(id) = value.object() else {
             return Ok(value);
         };
-        let object = self.objects[id.0 as usize]
-            .as_ref()
-            .expect("live value")
-            .clone();
+        let object = self.objects[id.0 as usize].as_ref().expect("live value");
         if matches!(
             object,
             Object::Text(_) | Object::Range(_) | Object::Bag { .. } | Object::Drone(_)
@@ -76,52 +130,134 @@ impl Heap {
         if let Some(copy) = copies.objects.get(&id) {
             return Ok(Value::Object(*copy));
         }
-        if let Object::Module(module) = &object
+        if let Object::Module(module) = object
             && let Some(copy) = copies.modules.get(&module.fields)
         {
             return Ok(Value::Object(*copy));
         }
-        if matches!(object, Object::Sequence(_)) {
-            return Err(ValueError::new("NotImplementedException"));
+        enum Kind {
+            Elements { tuple: bool, count: usize },
+            Table { set: bool, slots: usize, live: usize },
+            Module(Module),
+            Function(Function),
         }
-        let target = self.alloc(Object::Sequence(vec![]));
-        copies.objects.insert(id, target.object().unwrap());
-        let copied = match object {
-            Object::List(values) | Object::Tuple(values) => {
-                let tuple = matches!(self.get(value), Some(Object::Tuple(_)));
-                *self.get_mut(target).unwrap() = if tuple {
+        let kind = match object {
+            Object::Sequence(_) => return Err(ValueError::new("NotImplementedException")),
+            Object::List(values) => Kind::Elements {
+                tuple: false,
+                count: values.len(),
+            },
+            Object::Tuple(values) => Kind::Elements {
+                tuple: true,
+                count: values.len(),
+            },
+            Object::Dict(table) | Object::Set(table) => Kind::Table {
+                set: table.is_set,
+                slots: table.entries.len(),
+                live: table.count,
+            },
+            Object::Module(module) => Kind::Module(module.clone()),
+            Object::Function(function) => Kind::Function(Function {
+                lexical_scope: None,
+                ..function.clone()
+            }),
+            _ => unreachable!(),
+        };
+        // Copying writes only to new objects and stores, so the source is
+        // read in place.
+        match kind {
+            Kind::Elements { tuple, count } => {
+                let target = self.alloc(if tuple {
                     Object::Tuple(vec![])
                 } else {
                     Object::List(vec![])
-                };
-                for value in values {
-                    let copied = self.deep_copy_with(value, copies, scopes)?;
-                    match self.get_mut(target).unwrap() {
-                        Object::List(elements) | Object::Tuple(elements) => elements.push(copied),
+                });
+                copies.objects.insert(id, target.object().unwrap());
+                let mut elements = Vec::with_capacity(count);
+                for position in 0..count {
+                    let element = match &self.objects[id.0 as usize] {
+                        Some(Object::List(values) | Object::Tuple(values)) => values[position],
                         _ => unreachable!(),
+                    };
+                    if self.copies_as_itself(element) {
+                        elements.push(element);
+                        continue;
+                    }
+                    // A tuple key's hash and equality read its elements, so
+                    // a tuple shows the elements copied so far while the
+                    // rest are copied. Nothing reads a list during a copy:
+                    // lists are never keys or parts of keys.
+                    let copied = if tuple {
+                        self.set_elements(target, elements);
+                        let copied = self.deep_copy_with(element, copies, scopes);
+                        elements = self.take_elements(target);
+                        copied
+                    } else {
+                        self.deep_copy_with(element, copies, scopes)
+                    };
+                    match copied {
+                        Ok(copied) => elements.push(copied),
+                        Err(error) => {
+                            self.set_elements(target, elements);
+                            return Err(error);
+                        }
                     }
                 }
-                return Ok(target);
+                self.set_elements(target, elements);
+                Ok(target)
             }
-            Object::Dict(table) | Object::Set(table) => {
-                let set = table.is_set;
-                *self.get_mut(target).unwrap() = if set {
+            Kind::Table { set, slots, live } => {
+                let target = self.alloc(if set {
                     Object::Set(Table::new(true, 0))
                 } else {
                     Object::Dict(Table::new(false, 0))
-                };
-                for entry in table.entries.into_iter().flatten() {
-                    let key = self.deep_copy_with(entry.key, copies, scopes)?;
-                    if set {
-                        self.set_insert(target, key)?;
-                    } else {
-                        let value = self.deep_copy_with(entry.value, copies, scopes)?;
-                        self.dict_insert(target, key, value)?;
+                });
+                copies.objects.insert(id, target.object().unwrap());
+                // The copy inserts the live entries in slot order. Nothing
+                // reads a dict or set during a copy (neither can be a key or
+                // part of one), so it is built aside and installed at the end.
+                let mut table = Table::new(set, 0);
+                table.buckets = vec![None; Table::grown_capacity(live)];
+                let mut result = Ok(());
+                for position in 0..slots {
+                    let (key, value) = match &self.objects[id.0 as usize] {
+                        Some(Object::Dict(table) | Object::Set(table)) => {
+                            match &table.entries[position] {
+                                Some(entry) => (entry.key, entry.value),
+                                None => continue,
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    let inserted = self.deep_copy_with(key, copies, scopes).and_then(|key| {
+                        if set {
+                            self.insert_copied(&mut table, key, None)
+                        } else {
+                            let value = self.deep_copy_with(value, copies, scopes)?;
+                            self.insert_copied(&mut table, key, Some(value))
+                        }
+                    });
+                    if let Err(error) = inserted {
+                        result = Err(error);
+                        break;
                     }
                 }
-                return Ok(target);
+                // Growing one insert at a time ends with the chains of one
+                // resize at the final capacity, as built here when no entry
+                // merged or failed.
+                if table.entries.len() != live {
+                    table.rebucket(Table::grown_capacity(table.entries.len()));
+                }
+                *self.get_mut(target).unwrap() = if set {
+                    Object::Set(table)
+                } else {
+                    Object::Dict(table)
+                };
+                result.map(|()| target)
             }
-            Object::Module(module) => {
+            Kind::Module(module) => {
+                let target = self.alloc(Object::Sequence(vec![]));
+                copies.objects.insert(id, target.object().unwrap());
                 copies
                     .modules
                     .insert(module.fields, target.object().unwrap());
@@ -131,34 +267,110 @@ impl Heap {
                 copies.stores.insert(source, fields);
                 *self.get_mut(target).unwrap() = Object::Module(Module { fields, ..module });
                 if existing.is_none() {
-                    for binding in self.store(source).fields.clone() {
-                        let value = self.deep_copy_with(binding.value, copies, scopes)?;
-                        self.store_set_symbol(fields, binding.symbol, value, binding.is_static);
-                    }
+                    self.copy_bindings_with(source, fields, copies, scopes)?;
                 }
-                return Ok(target);
+                Ok(target)
             }
-            Object::Function(mut function) => {
-                let mut placeholder = function.clone();
-                placeholder.lexical_scope = None;
-                *self.get_mut(target).unwrap() = Object::Function(placeholder);
-                function.implementation =
-                    scopes.copy_implementation(function.implementation, copies)?;
-                if let Some(scope) = function.lexical_scope {
-                    function.lexical_scope = Some(if let Some(scope) = copies.scopes.get(&scope) {
+            Kind::Function(placeholder) => {
+                let target = self.alloc(Object::Function(placeholder));
+                copies.objects.insert(id, target.object().unwrap());
+                let Some(Object::Function(source)) = &self.objects[id.0 as usize] else {
+                    unreachable!()
+                };
+                let (implementation, lexical_scope, method_object) = (
+                    source.implementation.clone(),
+                    source.lexical_scope,
+                    source.method_object,
+                );
+                let implementation = scopes.copy_implementation(implementation, copies)?;
+                let lexical_scope = match lexical_scope {
+                    Some(scope) => Some(if let Some(scope) = copies.scopes.get(&scope) {
                         *scope
                     } else {
                         scopes.copy_scope(scope, self, copies)?
-                    });
-                }
-                if let Some(receiver) = function.method_object {
-                    function.method_object = Some(self.deep_copy_with(receiver, copies, scopes)?);
-                }
-                Object::Function(function)
+                    }),
+                    None => None,
+                };
+                let method_object = match method_object {
+                    Some(receiver) => Some(self.deep_copy_with(receiver, copies, scopes)?),
+                    None => None,
+                };
+                let Some(Object::Function(function)) = self.get_mut(target) else {
+                    unreachable!()
+                };
+                function.implementation = implementation;
+                function.lexical_scope = lexical_scope;
+                function.method_object = method_object;
+                Ok(target)
             }
+        }
+    }
+    /// Values a deep copy returns unchanged: everything but `Null` that is
+    /// not an object, and the objects copies share.
+    #[inline]
+    fn copies_as_itself(&self, value: Value) -> bool {
+        match value.object() {
+            None => !matches!(value, Value::Null),
+            Some(id) => matches!(
+                self.objects[id.0 as usize],
+                Some(Object::Text(_) | Object::Range(_) | Object::Bag { .. } | Object::Drone(_))
+            ),
+        }
+    }
+    fn set_elements(&mut self, sequence: Value, elements: Vec<Value>) {
+        match self.get_mut(sequence) {
+            Some(Object::List(values) | Object::Tuple(values)) => *values = elements,
             _ => unreachable!(),
+        }
+    }
+    fn take_elements(&mut self, sequence: Value) -> Vec<Value> {
+        match self.get_mut(sequence) {
+            Some(Object::List(values) | Object::Tuple(values)) => std::mem::take(values),
+            _ => unreachable!(),
+        }
+    }
+    /// `dict_insert` (with a value) or `set_insert` (without) on a table
+    /// whose buckets are already sized for every entry it will get. Keys
+    /// with equal hashes share a bucket at any capacity and are compared
+    /// newest first either way, so the same comparisons run in the same order.
+    fn insert_copied(&self, table: &mut Table, key: Value, value: Option<Value>) -> Result<()> {
+        if value.is_some() {
+            if matches!(key, Value::Null) {
+                return Err(ValueError::new("ArgumentNullException"));
+            }
+            self.ensure_key(key)?;
+            table.version = table.version.wrapping_add(1);
+        } else {
+            self.ensure_key(key)?;
+        }
+        let hash = if matches!(key, Value::Null) {
+            0
+        } else {
+            self.hash(key)? & i32::MAX
         };
-        *self.get_mut(target).unwrap() = copied;
-        Ok(target)
+        let mut slot = table.buckets[hash as usize % table.buckets.len()];
+        while let Some(index) = slot {
+            let entry = table.entries[index].as_ref().unwrap();
+            if entry.hash == hash {
+                let mut steps = -1;
+                let equal = if matches!(entry.key, Value::Null) {
+                    matches!(key, Value::Null)
+                } else {
+                    self.py_equals(entry.key, key, &mut steps)?
+                };
+                if equal {
+                    if let Some(value) = value {
+                        table.entries[index].as_mut().unwrap().value = value;
+                    }
+                    return Ok(());
+                }
+            }
+            slot = entry.next;
+        }
+        table.push_entry(key, value.unwrap_or(Value::None), hash);
+        if value.is_none() {
+            table.version = table.version.wrapping_add(1);
+        }
+        Ok(())
     }
 }
