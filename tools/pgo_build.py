@@ -7,9 +7,9 @@ Results stay identical; only speed changes (typically 1.05x to 1.2x).
     python3 tools/pgo_build.py TRAIN [TRAIN ...] [--seeds 2]
 
 Each TRAIN is either `path/to/entry.py:leaderboard` (add `:mining` for the
-Mining DLC) or a workload folder as used by compare_builds.py: a script
-workspace with an ENTRY file naming the entry module, named after its
-leaderboard, with an optional MINING file. Train on the kinds of scripts you
+Mining DLC) or a workload folder: a script workspace with an ENTRY file
+naming the entry module, named after its leaderboard, with an optional MINING
+file. Train on the kinds of scripts you
 run; a mix of single- and multi-drone routes works best.
 
 Needs `rustup component add llvm-tools`. The binary is written to
