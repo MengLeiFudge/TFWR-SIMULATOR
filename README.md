@@ -1,6 +1,6 @@
 # TFWR Simulator
 
-Runs *The Farmer Was Replaced* scripts without the game, with exactly the game's results, 11× to 295× faster.
+Runs *The Farmer Was Replaced* scripts without the game, with exactly the game's results, 12× to 290× faster.
 
 ![Wall time for one run of each leaderboard route: simulator vs the game's own engine](docs/benchmark.png)
 
