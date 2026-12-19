@@ -337,7 +337,11 @@ impl Heap {
                     })
                 })
                 .collect(),
-            buckets: state.buckets.into_iter().map(|b| b.map(Slot::new)).collect(),
+            buckets: state
+                .buckets
+                .into_iter()
+                .map(|b| b.map(Slot::new))
+                .collect(),
             free: state.free,
             count: state.count,
             version: state.version,

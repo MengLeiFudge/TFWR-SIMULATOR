@@ -218,7 +218,11 @@ fn ground_name_hash_and_managed_identity_tuple_hash_are_distinct() {
 /// tables can be compared directly.
 fn reinserted(heap: &mut Heap, source: Value) -> (String, Option<&'static str>) {
     let state = heap.table_snapshot_v1(source).unwrap();
-    let target = if state.is_set { heap.set() } else { heap.dict() };
+    let target = if state.is_set {
+        heap.set()
+    } else {
+        heap.dict()
+    };
     let mut failure = None;
     for entry in state.entries.into_iter().flatten() {
         let null = matches!(entry.key, Value::Null)
@@ -242,7 +246,10 @@ fn reinserted(heap: &mut Heap, source: Value) -> (String, Option<&'static str>) 
 }
 fn copied(heap: &mut Heap, source: Value) -> (String, Option<&'static str>) {
     let mut copies = CloneMap::default();
-    let failure = heap.deep_copy(source, &mut copies).err().map(|error| error.key);
+    let failure = heap
+        .deep_copy(source, &mut copies)
+        .err()
+        .map(|error| error.key);
     let target = Value::Object(copies.objects[&source.object().unwrap()]);
     (
         format!("{:?}", heap.table_snapshot_v1(target).unwrap()),
@@ -275,7 +282,8 @@ fn table_copies_match_reinserting_every_entry() {
                     if set {
                         heap.set_insert(table, key).unwrap();
                     } else {
-                        heap.dict_insert(table, key, Value::Number(i as f64)).unwrap();
+                        heap.dict_insert(table, key, Value::Number(i as f64))
+                            .unwrap();
                     }
                 }
                 if removals {
@@ -313,7 +321,8 @@ fn table_copy_that_fails_partway_keeps_the_entries_before_it() {
                 } else {
                     Value::Number(i as f64)
                 };
-                heap.dict_insert(dict, Value::Number(i as f64), value).unwrap();
+                heap.dict_insert(dict, Value::Number(i as f64), value)
+                    .unwrap();
             }
             let copy = copied(&mut heap, dict);
             assert_eq!(copy.1, Some("NullReferenceException"));
@@ -335,12 +344,20 @@ fn table_copy_merges_keys_a_snapshot_held_twice() {
         let entry = |key: f64, value: f64, next| {
             Some(TableEntryV1 {
                 key: Value::Number(key),
-                value: if set { Value::None } else { Value::Number(value) },
+                value: if set {
+                    Value::None
+                } else {
+                    Value::Number(value)
+                },
                 hash: number_hash(key) & i32::MAX,
                 next,
             })
         };
-        let mut entries = vec![entry(2.0, 0.0, None), entry(1.0, 1.0, None), entry(3.0, 0.0, None)];
+        let mut entries = vec![
+            entry(2.0, 0.0, None),
+            entry(1.0, 1.0, None),
+            entry(3.0, 0.0, None),
+        ];
         entries.push(entry(1.0, 2.0, Some(1)));
         for (index, slot) in entries.iter_mut().enumerate().take(3) {
             let bucket = slot.as_ref().unwrap().hash as usize % 7;

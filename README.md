@@ -4,26 +4,28 @@ Runs *The Farmer Was Replaced* scripts without the game, with exactly the game's
 
 ![Wall time for one run of each leaderboard route: simulator vs the game's own engine](docs/benchmark.png)
 
-One run of each leaderboard route on a Ryzen 7 9800X3D. Every run matched the game exactly ([details](docs/validation.md)).
+One run of each leaderboard route on a Ryzen 7 9800X3D. Every run matched the game's own engine exactly.
 
 ## Install
 
-1. Install [Rust](https://rustup.rs/) 1.99 or newer.
-2. Build and install:
+Download `tfwr-sim` for Windows or Linux from [Releases](https://github.com/ProtonDev-sys/TFWR-SIMULATOR/releases/latest). Release builds are profile-guided, the fastest kind.
 
-   ```sh
-   git clone https://github.com/ProtonDev-sys/TFWR-SIMULATOR
-   cd TFWR-SIMULATOR
-   cargo install --path . --locked
-   ```
+Or build it yourself with [Rust](https://rustup.rs/) 1.99 or newer:
 
-3. Test a script on 500 seeds, or open the web UI:
+```sh
+cargo install --git https://github.com/ProtonDev-sys/TFWR-SIMULATOR --locked
+```
 
-   ```sh
-   tfwr-sim path/to/Saves/Save0/hay_single.py --leaderboard hay_single --count 500
-   tfwr-sim ui
-   ```
+## Use
 
-Unofficial: the first run reads the game data from your own Steam copy. If it isn't found, add `--game-root "path/to/The Farmer Was Replaced"`.
+```sh
+tfwr-sim path/to/Saves/Save0/hay_single.py --leaderboard hay_single --count 500
+tfwr-sim ui
+tfwr-sim --help
+```
 
-[Usage](docs/usage.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+The first command runs your script on seeds 1 to 500 and summarises the times. `tfwr-sim ui` does the same in a local web page.
+
+The first run reads the game data from your own Steam copy. If it isn't found, add `--game-root "path/to/The Farmer Was Replaced"`.
+
+Unofficial. [MIT license](LICENSE).

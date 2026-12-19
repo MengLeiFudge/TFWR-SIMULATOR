@@ -1,5 +1,5 @@
 //! OpenSimplex 2014 two/three-dimensional noise, preserving original operation order.
-//! Algorithm Kurt Spencer; C# refactor digitalshadow, Unlicense. See THIRD_PARTY_NOTICES.md.
+//! Algorithm Kurt Spencer; C# refactor digitalshadow, Unlicense. See LICENSE-THIRD-PARTY.
 use crate::{numeric::mono_i32, opensimplex_tables::*};
 use std::{fmt, sync::OnceLock};
 #[derive(Clone, Debug, PartialEq, Eq)]

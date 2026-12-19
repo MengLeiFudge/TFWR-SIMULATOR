@@ -1,5 +1,5 @@
 //! Mono SimpleCollator for the two audited cultures and CompareOptions.None.
-//! Copyright (C) 2005 Novell, Inc.; translated under MIT, see THIRD_PARTY_NOTICES.md.
+//! Copyright (C) 2005 Novell, Inc.; translated under MIT, see LICENSE-THIRD-PARTY.
 //! The en-GB and invariant tables have the same 35 single-unit expansions, no
 //! CJK override, no level-two remapping, and no French reverse-secondary sort.
 use crate::{

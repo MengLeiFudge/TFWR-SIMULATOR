@@ -1,6 +1,6 @@
 //! AMD win-libm tables, translated without changing their binary values.
 //! Source: amd/win-libm commit 6121d02aef0c775947d5dc655d7fc4ccfe2144ab.
-//! Copyright (c) 2002-2019 Advanced Micro Devices, Inc. MIT license; see THIRD_PARTY_NOTICES.md.
+//! Copyright (c) 2002-2019 Advanced Micro Devices, Inc. MIT license; see LICENSE-THIRD-PARTY.
 
 pub static INV_HEAD: [f64; 257] = [
     f64::from_bits(0x4000000000000000),

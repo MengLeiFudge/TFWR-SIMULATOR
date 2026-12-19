@@ -1,6 +1,6 @@
 //! Exact operation-order port of the AMD win-libm FMA3 backend used by the audited
 //! Windows Mono runtime. All fused operations are explicit; host pow/log are unused.
-//! Copyright (c) 2002-2019 Advanced Micro Devices, Inc.; MIT, see THIRD_PARTY_NOTICES.md.
+//! Copyright (c) 2002-2019 Advanced Micro Devices, Inc.; MIT, see LICENSE-THIRD-PARTY.
 use crate::exact_math_tables::*;
 const SIGN: u64 = 0x8000000000000000;
 const MANT: u64 = 0x000fffffffffffff;

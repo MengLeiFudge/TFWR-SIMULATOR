@@ -139,8 +139,15 @@ impl Heap {
             return Ok(Value::Object(*copy));
         }
         enum Kind {
-            Elements { tuple: bool, count: usize },
-            Table { set: bool, slots: usize, live: usize },
+            Elements {
+                tuple: bool,
+                count: usize,
+            },
+            Table {
+                set: bool,
+                slots: usize,
+                live: usize,
+            },
             Module(Module),
             Function(Function),
         }

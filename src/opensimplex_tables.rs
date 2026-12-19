@@ -1,4 +1,4 @@
-//! OpenSimplex 2014 lookup data from digitalshadow, Unlicense. See THIRD_PARTY_NOTICES.md.
+//! OpenSimplex 2014 lookup data from digitalshadow, Unlicense. See LICENSE-THIRD-PARTY.
 pub static CONTRIBUTIONS_2_0: [[i32; 3]; 4] = [[1, 1, 0], [1, 0, 1], [0, 0, 0], [0, 1, -1]];
 pub static CONTRIBUTIONS_2_1: [[i32; 3]; 4] = [[1, 1, 0], [1, 0, 1], [0, 0, 0], [0, -1, 1]];
 pub static CONTRIBUTIONS_2_2: [[i32; 3]; 4] = [[1, 1, 0], [1, 0, 1], [0, 0, 0], [2, 1, 1]];

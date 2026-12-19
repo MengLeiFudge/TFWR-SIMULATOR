@@ -120,7 +120,12 @@ impl Table {
         } else {
             let mut previous = self.buckets[bucket].unwrap().index();
             while self.entries[previous].as_ref().unwrap().next != link {
-                previous = self.entries[previous].as_ref().unwrap().next.unwrap().index();
+                previous = self.entries[previous]
+                    .as_ref()
+                    .unwrap()
+                    .next
+                    .unwrap()
+                    .index();
             }
             self.entries[previous].as_mut().unwrap().next = entry.next;
         }
