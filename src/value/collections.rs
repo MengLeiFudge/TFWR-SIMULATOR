@@ -71,7 +71,7 @@ impl Table {
             if let Some(entry) = entry {
                 let bucket = entry.hash as usize % capacity;
                 entry.next = self.buckets[bucket];
-                self.buckets[bucket] = Some(index);
+                self.buckets[bucket] = Some(Slot::new(index));
             }
         }
     }
@@ -86,7 +86,7 @@ impl Table {
             hash,
             next: self.buckets[bucket],
         }));
-        self.buckets[bucket] = Some(index);
+        self.buckets[bucket] = Some(Slot::new(index));
         self.count += 1;
     }
     fn insert_new(&mut self, key: Value, value: Value, hash: i32) {
@@ -108,18 +108,19 @@ impl Table {
             hash,
             next: self.buckets[bucket],
         });
-        self.buckets[bucket] = Some(index);
+        self.buckets[bucket] = Some(Slot::new(index));
         self.count += 1;
     }
     fn remove_slot(&mut self, index: usize) -> Value {
         let entry = self.entries[index].take().unwrap();
         let bucket = entry.hash as usize % self.buckets.len();
-        if self.buckets[bucket] == Some(index) {
+        let link = Some(Slot::new(index));
+        if self.buckets[bucket] == link {
             self.buckets[bucket] = entry.next;
         } else {
-            let mut previous = self.buckets[bucket].unwrap();
-            while self.entries[previous].as_ref().unwrap().next != Some(index) {
-                previous = self.entries[previous].as_ref().unwrap().next.unwrap();
+            let mut previous = self.buckets[bucket].unwrap().index();
+            while self.entries[previous].as_ref().unwrap().next != link {
+                previous = self.entries[previous].as_ref().unwrap().next.unwrap().index();
             }
             self.entries[previous].as_mut().unwrap().next = entry.next;
         }
@@ -190,7 +191,8 @@ impl Heap {
             self.hash(key)? & i32::MAX
         };
         let mut slot = table.buckets[hash as usize % table.buckets.len()];
-        while let Some(index) = slot {
+        while let Some(link) = slot {
+            let index = link.index();
             let entry = table.entries[index].as_ref().unwrap();
             if entry.hash == hash {
                 let mut steps = -1;
@@ -224,8 +226,8 @@ impl Heap {
                 }
                 let hash = self.hash(key).ok()? & i32::MAX;
                 let mut slot = table.buckets[hash as usize % table.buckets.len()];
-                while let Some(index) = slot {
-                    let entry = table.entries[index].as_ref().unwrap();
+                while let Some(link) = slot {
+                    let entry = table.entries[link.index()].as_ref().unwrap();
                     if entry.hash == hash {
                         let mut steps = -1;
                         let equal = if matches!(entry.key, Value::Null) {
@@ -787,14 +789,7 @@ impl Heap {
         }
         let table = self.table_mut(set)?;
         if table.count > 0 && table.buckets.len() / table.count > 3 {
-            table.buckets = vec![None; prime(table.count)];
-            for (index, entry) in table.entries.iter_mut().enumerate() {
-                if let Some(entry) = entry {
-                    let bucket = entry.hash as usize % table.buckets.len();
-                    entry.next = table.buckets[bucket];
-                    table.buckets[bucket] = Some(index);
-                }
-            }
+            table.rebucket(prime(table.count));
         }
         Ok(Costed {
             value: set,

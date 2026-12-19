@@ -169,17 +169,36 @@ pub struct Namespace {
     pub version: u32,
 }
 
+/// A table slot index stored as index + 1, so a link fits in 4 bytes:
+/// `Option<Slot>` where `Option<usize>` takes 16.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Slot(std::num::NonZeroU32);
+impl Slot {
+    #[inline]
+    fn new(index: usize) -> Self {
+        Self(
+            u32::try_from(index + 1)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
+                .expect("table slot"),
+        )
+    }
+    #[inline]
+    fn index(self) -> usize {
+        (self.0.get() - 1) as usize
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub key: Value,
     pub value: Value,
     hash: i32,
-    next: Option<usize>,
+    next: Option<Slot>,
 }
 #[derive(Clone, Debug)]
 pub struct Table {
     entries: Vec<Option<Entry>>,
-    buckets: Vec<Option<usize>>,
+    buckets: Vec<Option<Slot>>,
     free: Vec<usize>,
     pub count: usize,
     pub version: u32,
@@ -236,11 +255,11 @@ impl Heap {
                         key: e.key,
                         value: e.value,
                         hash: e.hash,
-                        next: e.next,
+                        next: e.next.map(Slot::index),
                     })
                 })
                 .collect(),
-            buckets: table.buckets.clone(),
+            buckets: table.buckets.iter().map(|b| b.map(Slot::index)).collect(),
             free: table.free.clone(),
             count: table.count,
             version: table.version,
@@ -314,11 +333,11 @@ impl Heap {
                         key: e.key,
                         value: e.value,
                         hash: e.hash,
-                        next: e.next,
+                        next: e.next.map(Slot::new),
                     })
                 })
                 .collect(),
-            buckets: state.buckets,
+            buckets: state.buckets.into_iter().map(|b| b.map(Slot::new)).collect(),
             free: state.free,
             count: state.count,
             version: state.version,

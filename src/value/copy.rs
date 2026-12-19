@@ -352,7 +352,8 @@ impl Heap {
             self.hash(key)? & i32::MAX
         };
         let mut slot = table.buckets[hash as usize % table.buckets.len()];
-        while let Some(index) = slot {
+        while let Some(link) = slot {
+            let index = link.index();
             let entry = table.entries[index].as_ref().unwrap();
             if entry.hash == hash {
                 let mut steps = -1;
