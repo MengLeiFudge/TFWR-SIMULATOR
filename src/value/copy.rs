@@ -1,5 +1,6 @@
 use super::*;
 use crate::fxhash::FxHashMap;
+use std::collections::hash_map;
 
 #[derive(Default, Debug)]
 pub struct CloneMap {
@@ -127,9 +128,11 @@ impl Heap {
         ) {
             return Ok(value);
         }
-        if let Some(copy) = copies.objects.get(&id) {
-            return Ok(Value::Object(*copy));
-        }
+        // One probe finds an earlier copy or the slot its copy will take.
+        let vacant = match copies.objects.entry(id) {
+            hash_map::Entry::Occupied(copy) => return Ok(Value::Object(*copy.get())),
+            hash_map::Entry::Vacant(vacant) => vacant,
+        };
         if let Object::Module(module) = object
             && let Some(copy) = copies.modules.get(&module.fields)
         {
@@ -172,7 +175,7 @@ impl Heap {
                 } else {
                     Object::List(vec![])
                 });
-                copies.objects.insert(id, target.object().unwrap());
+                vacant.insert(target.object().unwrap());
                 let mut elements = Vec::with_capacity(count);
                 for position in 0..count {
                     let element = match &self.objects[id.0 as usize] {
@@ -212,7 +215,7 @@ impl Heap {
                 } else {
                     Object::Dict(Table::new(false, 0))
                 });
-                copies.objects.insert(id, target.object().unwrap());
+                vacant.insert(target.object().unwrap());
                 // The copy inserts the live entries in slot order. Nothing
                 // reads a dict or set during a copy (neither can be a key or
                 // part of one), so it is built aside and installed at the end.
@@ -257,7 +260,7 @@ impl Heap {
             }
             Kind::Module(module) => {
                 let target = self.alloc(Object::Sequence(vec![]));
-                copies.objects.insert(id, target.object().unwrap());
+                vacant.insert(target.object().unwrap());
                 copies
                     .modules
                     .insert(module.fields, target.object().unwrap());
@@ -273,7 +276,7 @@ impl Heap {
             }
             Kind::Function(placeholder) => {
                 let target = self.alloc(Object::Function(placeholder));
-                copies.objects.insert(id, target.object().unwrap());
+                vacant.insert(target.object().unwrap());
                 let Some(Object::Function(source)) = &self.objects[id.0 as usize] else {
                     unreachable!()
                 };
