@@ -2,7 +2,7 @@
 //! most one original continuation yield, so suspension points, operation charges,
 //! node entry, and accumulator contents match the original coroutine exactly.
 use super::*;
-use std::collections::BTreeSet;
+use crate::fxhash::FxHashMap;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -437,14 +437,22 @@ pub(super) struct Compiled {
 }
 
 struct FunctionEntry {
-    locals: Rc<[String]>,
-    scopes: Box<[Id]>,
+    // Outer to inner, including this function. Sorted once in parser order.
+    scopes: Box<[Rc<[String]>]>,
     unit: std::cell::OnceCell<Rc<Unit>>,
+}
+
+impl FunctionEntry {
+    fn locals(&self) -> &Rc<[String]> {
+        self.scopes.last().expect("function has a lexical scope")
+    }
 }
 
 impl Compiled {
     pub(super) fn function_locals(&self, node: Id) -> Option<&[String]> {
-        self.functions.get(&node).map(|entry| entry.locals.as_ref())
+        self.functions
+            .get(&node)
+            .map(|entry| entry.locals().as_ref())
     }
 
     pub(super) fn function(
@@ -483,7 +491,8 @@ struct Builder<'a> {
     heap: &'a mut Heap,
     program: &'a Program,
     compiled: &'a Compiled,
-    scopes: &'a [&'a BTreeSet<String>],
+    scopes: &'a [Rc<[String]>],
+    text_indices: FxHashMap<u32, u32>,
     unit: Unit,
     values: u32,
     iterators: u32,
@@ -538,16 +547,15 @@ pub(super) fn compile(
 fn collect_functions(
     program: &Program,
     node: Id,
-    scopes: &mut Vec<Id>,
+    scopes: &mut Vec<Rc<[String]>>,
     compiled: &Compiled,
     output: &mut crate::fxhash::FxHashMap<Id, FunctionEntry>,
     heap: &mut Heap,
     defer_functions: bool,
 ) {
     if let Form::Function { locals, .. } = &program.nodes[node].form {
-        scopes.push(node);
+        scopes.push(locals.iter().cloned().collect());
         let entry = FunctionEntry {
-            locals: locals.iter().cloned().collect(),
             scopes: scopes.as_slice().into(),
             unit: Default::default(),
         };
@@ -612,29 +620,22 @@ fn function_unit(
     let Form::Function { parameters, .. } = &program.nodes[node].form else {
         unreachable!()
     };
-    let scopes = entry
-        .scopes
-        .iter()
-        .map(|&scope| match &program.nodes[scope].form {
-            Form::Function { locals, .. } => locals,
-            _ => unreachable!("lexical scopes were collected from function nodes"),
-        })
-        .collect::<Vec<_>>();
     let mut builder = Builder {
         heap,
         program,
         compiled,
-        scopes: &scopes,
+        scopes: &entry.scopes,
+        text_indices: FxHashMap::default(),
         unit: empty_unit(),
         values: 0,
         iterators: 0,
         loops: vec![],
         function: true,
     };
-    builder.unit.locals = entry.locals.clone();
+    builder.unit.locals = entry.locals().clone();
     builder.unit.parameters = parameters
         .iter()
-        .map(|name| entry.locals.binary_search(name).unwrap() as u32)
+        .map(|name| entry.locals().binary_search(name).unwrap() as u32)
         .collect();
     let children = &program.nodes[node].children;
     if compiled.observed {
@@ -772,6 +773,7 @@ pub(super) fn root_unit(
         program,
         compiled,
         scopes: &[],
+        text_indices: FxHashMap::default(),
         unit: empty_unit(),
         values: 0,
         iterators: 0,
@@ -788,7 +790,7 @@ pub(super) fn root_unit(
     unit
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
     fn pc(&self) -> u32 {
         self.unit.ops.len() as u32
     }
@@ -818,17 +820,19 @@ impl Builder<'_> {
         }
     }
     fn text(&mut self, text: &str) -> u32 {
-        if let Some(index) = self.unit.texts.iter().position(|known| known == text) {
-            return index as u32;
+        let symbol = self.heap.symbol(text);
+        let next = self.unit.texts.len() as u32;
+        let index = *self.text_indices.entry(symbol).or_insert(next);
+        if index == next {
+            self.unit.texts.push(text.into());
+            self.unit.symbols.push(symbol);
+            self.unit.hints.push(std::cell::Cell::new(0));
         }
-        self.unit.texts.push(text.into());
-        self.unit.symbols.push(self.heap.symbol(text));
-        self.unit.hints.push(std::cell::Cell::new(0));
-        (self.unit.texts.len() - 1) as u32
+        index
     }
     fn resolve(&mut self, name: &str) -> Name {
         for (hops, locals) in self.scopes.iter().rev().enumerate() {
-            if let Some(slot) = locals.iter().position(|local| local == name) {
+            if let Ok(slot) = locals.binary_search_by(|local| local.as_str().cmp(name)) {
                 return if hops == 0 {
                     Name::Local(slot as u32)
                 } else {
@@ -838,7 +842,7 @@ impl Builder<'_> {
         }
         Name::Global(self.scopes.len() as u16, self.text(name))
     }
-    fn node(&self, id: Id) -> &ast::Node {
+    fn node(&self, id: Id) -> &'a ast::Node {
         &self.program.nodes[id]
     }
     fn dependency(&self, id: Id) -> u8 {
@@ -862,7 +866,7 @@ impl Builder<'_> {
     /// Original Eval of `id`: leaves its value in the accumulator.
     fn expression(&mut self, id: Id, depth: usize) {
         let node_id = id as u32;
-        let form = self.node(id).form.clone();
+        let form = &self.node(id).form;
         let enters = !matches!(form, Form::Sequence | Form::Bracket);
         if enters && depth > 1100 {
             self.emit(Op::DepthError);
@@ -874,15 +878,15 @@ impl Builder<'_> {
                 depth: depth as u32,
             });
         }
-        let children = self.node(id).children.clone();
+        let children = &self.node(id).children;
         match form {
             Form::Literal(literal) => {
                 self.blink(id);
                 match literal {
-                    Literal::Number(x) => self.literal(node_id, Value::Number(x)),
-                    Literal::Bool(x) => self.literal(node_id, Value::Bool(x)),
+                    Literal::Number(x) => self.literal(node_id, Value::Number(*x)),
+                    Literal::Bool(x) => self.literal(node_id, Value::Bool(*x)),
                     Literal::None => self.literal(node_id, Value::None),
-                    Literal::Direction(x) => self.literal(node_id, Value::Direction(x)),
+                    Literal::Direction(x) => self.literal(node_id, Value::Direction(*x)),
                     _ => {
                         self.emit(Op::LazyLiteral { node: node_id });
                     }
@@ -890,7 +894,7 @@ impl Builder<'_> {
             }
             Form::Name(name) => {
                 self.blink(id);
-                let name = self.resolve(&name);
+                let name = self.resolve(name);
                 self.emit(Op::Load {
                     node: node_id,
                     name,
@@ -903,7 +907,7 @@ impl Builder<'_> {
                     capacity: children.len() as u32,
                 });
                 self.values += 1;
-                for child in children {
+                for &child in children {
                     self.expression(child, depth + 1);
                     self.emit(Op::SeqPush);
                 }
@@ -928,11 +932,10 @@ impl Builder<'_> {
             Form::Unary(op) => {
                 self.enter(id);
                 self.expression(children[0], depth + 1);
-                let op = if let Some(index) = self.unit.unary.iter().position(|known| *known == op)
-                {
+                let op = if let Some(index) = self.unit.unary.iter().position(|known| known == op) {
                     index
                 } else {
-                    self.unit.unary.push(op);
+                    self.unit.unary.push(op.clone());
                     self.unit.unary.len() - 1
                 };
                 self.emit(Op::Unary {
@@ -944,7 +947,7 @@ impl Builder<'_> {
             Form::Binary { op, .. } => {
                 self.enter(id);
                 self.expression(children[0], depth + 1);
-                let op = Operator::of(&op);
+                let op = Operator::of(op);
                 match op {
                     Operator::And | Operator::Or => {
                         let at = self.emit(Op::AndOr {
@@ -972,10 +975,7 @@ impl Builder<'_> {
                         let namespace = self.pc();
                         self.patch(at, namespace);
                         let member = match &self.node(children[1]).form {
-                            Form::Name(name) => {
-                                let name = name.clone();
-                                self.text(&name)
-                            }
+                            Form::Name(name) => self.text(name),
                             _ => NO_MEMBER,
                         };
                         let right = children[1] as u32;
@@ -1000,7 +1000,7 @@ impl Builder<'_> {
             }
             Form::Comparison(operators) => {
                 self.enter(id);
-                for child in &children {
+                for child in children {
                     self.expression(*child, depth + 1);
                     self.emit(Op::Push);
                     self.values += 1;
@@ -1023,7 +1023,7 @@ impl Builder<'_> {
                 self.blink(id);
                 self.emit(Op::AssignRhs { node: node_id });
                 self.values += 1;
-                self.assign(children[0], AssignOp::of(&op), depth);
+                self.assign(children[0], AssignOp::of(op), depth);
                 self.emit(Op::SetNone);
             }
             Form::Call => {
@@ -1042,14 +1042,14 @@ impl Builder<'_> {
                 self.values -= 2;
             }
             Form::Definition { name, is_static } => {
-                let target = self.resolve(&name);
-                let text = self.text(&name);
+                let target = self.resolve(name);
+                let text = self.text(name);
                 self.blink(id);
                 self.emit(Op::Define {
                     node: node_id,
                     function: children[0] as u32,
                     name: target,
-                    is_static,
+                    is_static: *is_static,
                     text,
                 });
             }
@@ -1129,7 +1129,7 @@ impl Builder<'_> {
                 });
                 let next = self.emit(Op::ForNext { exit: u32::MAX });
                 self.values += 1;
-                self.assign(pattern, AssignOp::Set, depth);
+                self.assign(*pattern, AssignOp::Set, depth);
                 self.blink(id);
                 self.expression(children[1], depth + 1);
                 let done = self.pc() as usize;
@@ -1249,7 +1249,7 @@ impl Builder<'_> {
     /// boundary) before any yield: its statement-value sequence is unobservable.
     fn statements(&mut self, id: Id, depth: usize) {
         if matches!(self.node(id).form, Form::Sequence) {
-            for child in self.node(id).children.clone() {
+            for &child in &self.node(id).children {
                 self.expression(child, depth + 1);
             }
         } else {
@@ -1314,10 +1314,10 @@ impl Builder<'_> {
     }
     /// Original Assign task: the assigned value is on top of the operand stack.
     fn assign(&mut self, id: Id, op: AssignOp, depth: usize) {
-        let children = self.node(id).children.clone();
-        match self.node(id).form.clone() {
+        let children = &self.node(id).children;
+        match &self.node(id).form {
             Form::Name(name) => {
-                let name = self.resolve(&name);
+                let name = self.resolve(name);
                 self.emit(Op::Store {
                     node: id as u32,
                     name,
@@ -1327,13 +1327,13 @@ impl Builder<'_> {
             }
             Form::Bracket => self.assign(children[0], op, depth),
             Form::List | Form::Tuple => {
-                let elements = self.node(children[0]).children.clone();
+                let elements = &self.node(children[0]).children;
                 self.emit(Op::Unpack {
                     count: elements.len() as u32,
                 });
                 self.values += elements.len() as u32;
                 self.values -= 1;
-                for element in elements {
+                for &element in elements {
                     self.assign(element, op, depth);
                 }
             }
@@ -1342,10 +1342,7 @@ impl Builder<'_> {
                 match target.as_str() {
                     "." => {
                         let member = match &self.node(children[1]).form {
-                            Form::Name(name) => {
-                                let name = name.clone();
-                                self.text(&name)
-                            }
+                            Form::Name(name) => self.text(name),
                             _ => NO_MEMBER,
                         };
                         self.emit(Op::AssignAttribute {

@@ -1229,6 +1229,24 @@ pub mod workspace;
 mod port_tests {
     use super::*;
     #[test]
+    fn failed_fused_right_load_keeps_the_same_stack_as_unfused_code() {
+        let run = |observed| {
+            let mut vm = Vm::new(
+                BTreeMap::from([(
+                    "main".into(),
+                    "a=42\nb=a+missing\n".encode_utf16().collect(),
+                )]),
+                Environment::default(),
+            );
+            vm.observe_nodes = observed;
+            let mut t = vm.start("main", MonoRandom::new(9), 0., 0).unwrap();
+            let error = vm.step(&mut t, 199., &mut Observer::default()).unwrap_err();
+            assert_eq!(t.stack.last(), Some(&Value::Number(42.)));
+            (error.key, t.stack, t.active.current, t.op_count)
+        };
+        assert_eq!(run(false), run(true));
+    }
+    #[test]
     fn every_literal_branch_reports_the_native_achievement() {
         let mut vm = Vm::new(
             BTreeMap::from([("main".into(), "if True:\n    pass\nif False:\n    pass\nwhile False:\n    pass\nwhile True:\n    break\n".encode_utf16().collect())]),

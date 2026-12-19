@@ -121,10 +121,12 @@ impl Heap {
         let Some(id) = value.object() else {
             return Ok(value);
         };
-        let object = self.objects[id.0 as usize].as_ref().expect("live value");
+        let slot = self.objects[id.0 as usize].as_ref().expect("live value");
         if matches!(
-            object,
-            Object::Text(_) | Object::Range(_) | Object::Bag { .. } | Object::Drone(_)
+            slot,
+            HeapObject::Owned(
+                Object::Text(_) | Object::Range(_) | Object::Bag { .. } | Object::Drone(_)
+            )
         ) {
             return Ok(value);
         }
@@ -133,6 +135,32 @@ impl Heap {
             hash_map::Entry::Occupied(copy) => return Ok(Value::Object(*copy.get())),
             hash_map::Entry::Vacant(vacant) => vacant,
         };
+        // Memoize distinct handles even when the payload can be shared. A
+        // nested handle needs recursive copying, and Null must still fail at
+        // its original position with the earlier elements visible.
+        let shared = match slot {
+            HeapObject::Shared(shared) => Some(shared.clone()),
+            HeapObject::Owned(Object::List(v) | Object::Tuple(v))
+                if !v.is_empty()
+                    && v.iter()
+                        .all(|v| !matches!(v, Value::Object(_) | Value::Null)) =>
+            {
+                let slot = &mut self.objects[id.0 as usize];
+                let Some(HeapObject::Owned(object)) = slot.take() else {
+                    unreachable!()
+                };
+                let shared = std::sync::Arc::new(object);
+                *slot = Some(HeapObject::Shared(shared.clone()));
+                Some(shared)
+            }
+            _ => None,
+        };
+        if let Some(shared) = shared {
+            let target = self.alloc_slot(HeapObject::Shared(shared));
+            vacant.insert(target.object().unwrap());
+            return Ok(target);
+        }
+        let object = self.get(value).unwrap();
         if let Object::Module(module) = object
             && let Some(copy) = copies.modules.get(&module.fields)
         {
@@ -185,7 +213,7 @@ impl Heap {
                 vacant.insert(target.object().unwrap());
                 let mut elements = Vec::with_capacity(count);
                 for position in 0..count {
-                    let element = match &self.objects[id.0 as usize] {
+                    let element = match self.get(Value::Object(id)) {
                         Some(Object::List(values) | Object::Tuple(values)) => values[position],
                         _ => unreachable!(),
                     };
@@ -231,7 +259,7 @@ impl Heap {
                 table.buckets = vec![None; Table::grown_capacity(live)];
                 let mut result = Ok(());
                 for position in 0..slots {
-                    let (key, value) = match &self.objects[id.0 as usize] {
+                    let (key, value) = match self.get(Value::Object(id)) {
                         Some(Object::Dict(table) | Object::Set(table)) => {
                             match &table.entries[position] {
                                 Some(entry) => (entry.key, entry.value),
@@ -285,7 +313,7 @@ impl Heap {
             Kind::Function(placeholder) => {
                 let target = self.alloc(Object::Function(placeholder));
                 vacant.insert(target.object().unwrap());
-                let Some(Object::Function(source)) = &self.objects[id.0 as usize] else {
+                let Some(Object::Function(source)) = self.get(Value::Object(id)) else {
                     unreachable!()
                 };
                 let (implementation, lexical_scope, method_object) = (
@@ -324,7 +352,9 @@ impl Heap {
             None => !matches!(value, Value::Null),
             Some(id) => matches!(
                 self.objects[id.0 as usize],
-                Some(Object::Text(_) | Object::Range(_) | Object::Bag { .. } | Object::Drone(_))
+                Some(HeapObject::Owned(
+                    Object::Text(_) | Object::Range(_) | Object::Bag { .. } | Object::Drone(_)
+                ))
             ),
         }
     }

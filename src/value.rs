@@ -575,9 +575,16 @@ mod native_hash_tests {
     }
 }
 
+#[derive(Debug)]
+enum HeapObject {
+    Owned(Object),
+    // Only scalar leaves can be shared. They have no outgoing GC edges.
+    Shared(std::sync::Arc<Object>),
+}
+
 #[derive(Default, Debug)]
 pub struct Heap {
-    objects: Vec<Option<Object>>,
+    objects: Vec<Option<HeapObject>>,
     stores: Vec<Option<Namespace>>,
     object_generations: Vec<u32>,
     store_generations: Vec<u32>,
@@ -640,6 +647,9 @@ impl Heap {
         Self::default()
     }
     pub fn alloc(&mut self, object: Object) -> Value {
+        self.alloc_slot(HeapObject::Owned(object))
+    }
+    fn alloc_slot(&mut self, object: HeapObject) -> Value {
         self.allocations_since_collection += 1;
         let id = if let Some(id) = self.free_objects.pop() {
             self.object_generations[id.0 as usize] = self.object_generations[id.0 as usize]
@@ -672,12 +682,31 @@ impl Heap {
             .object()
             .and_then(|id| self.objects.get(id.0 as usize))
             .and_then(Option::as_ref)
+            .map(|slot| match slot {
+                HeapObject::Owned(object) => object,
+                HeapObject::Shared(object) => object.as_ref(),
+            })
     }
     pub fn get_mut(&mut self, value: Value) -> Option<&mut Object> {
-        value
-            .object()
-            .and_then(|id| self.objects.get_mut(id.0 as usize))
-            .and_then(Option::as_mut)
+        let slot = self.objects.get_mut(value.object()?.0 as usize)?;
+        match slot {
+            Some(HeapObject::Owned(object)) => Some(object),
+            Some(HeapObject::Shared(_)) => Some(Self::detach(slot)),
+            None => None,
+        }
+    }
+    // A write may introduce GC edges, even when the last sibling has
+    // already died. Always restore the ordinary tracing path.
+    #[cold]
+    fn detach(slot: &mut Option<HeapObject>) -> &mut Object {
+        let Some(HeapObject::Shared(shared)) = slot.take() else {
+            unreachable!()
+        };
+        let value = slot.insert(HeapObject::Owned(std::sync::Arc::unwrap_or_clone(shared)));
+        let HeapObject::Owned(object) = value else {
+            unreachable!()
+        };
+        object
     }
     pub fn text(&mut self, units: Vec<u16>) -> Value {
         self.alloc(Object::Text(units))

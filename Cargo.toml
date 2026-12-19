@@ -31,3 +31,7 @@ panic = "abort"
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[[example]]
+name = "pgo_build"
+path = "tools/pgo_build.rs"

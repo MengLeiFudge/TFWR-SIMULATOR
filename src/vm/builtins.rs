@@ -8,15 +8,10 @@ fn length(arguments: &[Value], expected: usize) -> Result<()> {
         Err(ValueError::new("error_wrong_number_args"))
     }
 }
-fn numbers(arguments: &[Value]) -> Result<Vec<f64>> {
-    arguments
-        .iter()
-        .map(|value| {
-            value
-                .number()
-                .ok_or_else(|| ValueError::new("error_wrong_args"))
-        })
-        .collect()
+fn number(value: &Value) -> Result<f64> {
+    value
+        .number()
+        .ok_or_else(|| ValueError::new("error_wrong_args"))
 }
 
 impl Vm {
@@ -39,13 +34,11 @@ impl Vm {
         }
         let result = match code {
             builtin::RANGE => {
-                length(&arguments, arguments.len().clamp(1, 3))?;
-                let args = numbers(&arguments)?;
-                let (start, end, step) = match args.as_slice() {
-                    [end] => (0.0, *end, 1.0),
-                    [start, end] => (*start, *end, 1.0),
-                    [start, end, step] => (*start, *end, *step),
-                    _ => unreachable!(),
+                let (start, end, step) = match arguments.as_slice() {
+                    [end] => (0.0, number(end)?, 1.0),
+                    [start, end] => (number(start)?, number(end)?, 1.0),
+                    [start, end, step] => (number(start)?, number(end)?, number(step)?),
+                    _ => return Err(ValueError::new("error_wrong_number_args")),
                 };
                 value::Costed {
                     value: self.heap.range(start, end, step)?,
@@ -76,9 +69,8 @@ impl Vm {
             }
             builtin::ABS => {
                 length(&arguments, 1)?;
-                let args = numbers(&arguments)?;
                 value::Costed {
-                    value: Value::Number(args[0].abs()),
+                    value: Value::Number(number(&arguments[0])?.abs()),
                     steps: 1,
                 }
             }
@@ -359,7 +351,7 @@ impl Vm {
             }
             builtin::SET_EXECUTION_SPEED | builtin::SET_WORLD_SIZE | builtin::HOVER => {
                 length(arguments, 1)?;
-                numbers(arguments)?;
+                number(&arguments[0])?;
             }
             builtin::USE_ITEM => {
                 if arguments.len() == 1 {

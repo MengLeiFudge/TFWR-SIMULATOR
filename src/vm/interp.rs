@@ -235,11 +235,11 @@ impl Vm {
             };
         }
         macro_rules! binary {
-            ($node:expr, $op:expr) => {{
+            ($node:expr, $op:expr, $left:expr) => {{
                 let node = $node;
                 let op = $op;
                 thread.active.current = Some(location!(node));
-                let left = thread.stack.pop().unwrap();
+                let left = $left;
                 let right = thread.active.value;
                 // Plain numbers: the original arithmetic at one step.
                 let fast = if let (Value::Number(a), Value::Number(b)) = (left, right) {
@@ -281,23 +281,31 @@ impl Vm {
             }};
         }
         macro_rules! store {
-            ($node:expr, $name:expr, $op:expr) => {{
+            ($node:expr, $name:expr, $op:expr, $rhs:expr) => {{
                 let node = $node;
                 let name = $name;
                 let op = $op;
-                let rhs = thread.stack.pop().unwrap();
-                let before = if op == compile::AssignOp::Set {
-                    None
+                let rhs = $rhs;
+                let result = if op == compile::AssignOp::Set {
+                    value::Costed {
+                        value: rhs,
+                        steps: 0,
+                    }
                 } else {
-                    Some(check!(self.lookup(thread, &unit, name, location!(node))).0)
+                    let before = check!(self.lookup(thread, &unit, name, location!(node))).0;
+                    check!(self.assigned_value(Some(before), rhs, op.text()))
                 };
-                let result = check!(self.assigned_value(before, rhs, op.text()));
                 self.assign_name(thread, &unit, name, result.value, false);
                 blink!(node);
                 charge!(f64::from(result.steps));
             }};
         }
         loop {
+            // Node entries never yield. Consume the entire prefix before dispatch.
+            while let Op::Enter { node, dependency } = unit.ops[pc] {
+                self.enter(thread, module, node, dependency);
+                pc += 1;
+            }
             let op = unit.ops[pc];
             pc += 1;
             match op {
@@ -344,7 +352,7 @@ impl Vm {
                         ObserverControl::Continue => {}
                     }
                 }
-                Op::Enter { node, dependency } => self.enter(thread, module, node, dependency),
+                Op::Enter { .. } => unreachable!(),
                 Op::DepthError => {
                     if self.observe_nodes {
                         check!(host.achievement("STACK_OVERFLOW"));
@@ -614,23 +622,36 @@ impl Vm {
                     thread.active.is_static &= is_static;
                 }
                 Op::Binary { node, op } => {
-                    binary!(node, op);
+                    binary!(node, op, thread.stack.pop().unwrap());
                 }
                 Op::SimpleBinary { expression } => {
                     let expression = unit.simple_binaries[expression as usize];
                     load!(expression.left_node, expression.left);
-                    thread.stack.push(thread.active.value);
+                    let left = thread.active.value;
                     pc += 2; // Skip Push and fetch the right operand.
                     match expression.right {
                         compile::Operand::Literal(value) => {
                             literal!(expression.right_node, value);
                         }
                         compile::Operand::Load(name) => {
-                            load!(expression.right_node, name);
+                            thread.active.current = Some(location!(expression.right_node));
+                            match self.lookup(thread, &unit, name, location!(expression.right_node))
+                            {
+                                Ok((value, stable)) => {
+                                    thread.active.value = value;
+                                    thread.active.is_static = stable;
+                                }
+                                Err(error) => {
+                                    // A failed right load leaves the left operand on the stack.
+                                    thread.stack.push(left);
+                                    save!();
+                                    return Err(error);
+                                }
+                            }
                         }
                     }
                     pc += 1; // Fetch Binary, including its exact error-resumption pc.
-                    binary!(expression.node, expression.op);
+                    binary!(expression.node, expression.op, left);
                 }
 
                 Op::Compare { node, start, count } => {
@@ -688,7 +709,7 @@ impl Vm {
                     thread.stack.push(thread.active.value);
                 }
                 Op::Store { node, name, op } => {
-                    store!(node, name, op);
+                    store!(node, name, op, thread.stack.pop().unwrap());
                 }
                 Op::AssignStore {
                     rhs_node,
@@ -697,9 +718,8 @@ impl Vm {
                     op,
                 } => {
                     thread.active.current = Some(location!(rhs_node));
-                    thread.stack.push(thread.active.value);
                     pc += 1;
-                    store!(node, name, op);
+                    store!(node, name, op, thread.active.value);
                 }
 
                 Op::Unpack { count } => {

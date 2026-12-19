@@ -384,3 +384,48 @@ fn table_copy_merges_keys_a_snapshot_held_twice() {
         assert!(copy.0.contains("count: 3"), "{}", copy.0);
     }
 }
+
+#[test]
+fn copied_scalar_leaves_detach_on_either_write_and_trace_new_edges() {
+    let mut heap = Heap::new();
+    let source = heap.list(vec![Value::Number(-0.0)]);
+    let mut copies = CloneMap::default();
+    let first = heap.deep_copy(source, &mut copies).unwrap();
+    assert_ne!(source, first);
+    assert_eq!(first, heap.deep_copy(source, &mut copies).unwrap());
+    copies.clear();
+    let second = heap.deep_copy(first, &mut copies).unwrap();
+    assert_ne!(first, second);
+    assert!(std::ptr::eq(
+        heap.get(source).unwrap(),
+        heap.get(second).unwrap()
+    ));
+    heap.append(source, Value::Bool(true)).unwrap();
+    let nested = heap.list(vec![Value::Number(42.0)]);
+    heap.append(first, nested).unwrap();
+    assert_eq!(heap.count(second).unwrap(), 1);
+    heap.collect(&[first, second], &[]).unwrap();
+    assert!(heap.get(nested).is_some());
+    assert!(heap.get(source).is_none());
+    // The last owner may reuse the buffer, but must become traceable too.
+    heap.append(second, nested).unwrap();
+    heap.collect(&[second], &[]).unwrap();
+    assert!(heap.get(nested).is_some());
+    assert!(heap.get(first).is_none());
+}
+
+#[test]
+fn tuple_with_a_nested_list_still_copies_the_list_and_preserves_aliases() {
+    let mut heap = Heap::new();
+    let list = heap.list(vec![Value::Number(1.)]);
+    let pair = heap.tuple(vec![list, list]);
+    let copy = heap.deep_copy(pair, &mut CloneMap::default()).unwrap();
+    let Some(Object::Tuple(elements)) = heap.get(copy) else {
+        panic!()
+    };
+    assert_eq!(elements[0], elements[1]);
+    let child = elements[0];
+    assert_ne!(child, list);
+    heap.append(child, Value::None).unwrap();
+    assert_eq!(heap.count(list).unwrap(), 1);
+}

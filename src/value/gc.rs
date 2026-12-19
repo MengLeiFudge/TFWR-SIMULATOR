@@ -78,7 +78,10 @@ impl Heap {
                         continue;
                     }
                     object_marks[index] = true;
-                    match self.objects[index].as_ref().unwrap() {
+                    let Some(HeapObject::Owned(object)) = &self.objects[index] else {
+                        continue;
+                    };
+                    match object {
                         Object::List(values) | Object::Tuple(values) | Object::Sequence(values) => {
                             work.extend(values.iter().copied().filter_map(object_root))
                         }
