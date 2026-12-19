@@ -236,6 +236,7 @@ impl<W: SchedulerWorld> Execution<W> {
         if self.proven_generation != self.world.unlock_generation() {
             self.proven_generation = self.world.unlock_generation();
             self.vm.proven_builtins = 0;
+            self.vm.proven_features = 0;
         }
         let main = self.world.main_drone();
         let mut dependencies = self.phase.dependencies;
@@ -442,12 +443,7 @@ impl<W: SchedulerWorld> Execution<W> {
                     failed = true;
                     break;
                 }
-                if let Some(index) = crate::ast::BUILTINS
-                    .iter()
-                    .position(|name| std::ptr::eq(*name, dependency))
-                {
-                    self.vm.proven_builtins |= 1 << index;
-                }
+                self.vm.prove(dependency);
             }
             if !failed {
                 self.states[id].as_mut().unwrap().dependencies.clear();

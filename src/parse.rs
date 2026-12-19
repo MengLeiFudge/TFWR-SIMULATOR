@@ -609,8 +609,10 @@ fn parse_registered(
         );
     }
     let names = parser.functions.keys().cloned().collect();
+    let tree_size = tree_size(&parser.nodes, root);
     (
         Ok(Program {
+            tree_size,
             nodes: parser.nodes,
             root,
             globals: bindings.vars,
@@ -620,6 +622,18 @@ fn parse_registered(
         }),
         names,
     )
+}
+
+/// Nodes a walk of `children` from `root` visits, counting repeats.
+fn tree_size(nodes: &[Node], root: Id) -> usize {
+    let mut size = 0;
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        size += 1;
+        // ForNode's binding pattern is separate from the native Node.slots.
+        pending.extend_from_slice(&nodes[id].children);
+    }
+    size
 }
 
 /// Additional source checks performed by CodeWindow after Parser.Parse.

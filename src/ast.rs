@@ -76,6 +76,9 @@ pub struct Program {
     pub variables: BTreeSet<String>,
     pub wildcard_modules: BTreeSet<String>,
     pub functions: BTreeMap<String, Id>,
+    /// Nodes visited by a walk of `children` from the root, counted once per
+    /// visit: the size a leaderboard charges against its code budget.
+    pub tree_size: usize,
 }
 
 #[derive(Default)]

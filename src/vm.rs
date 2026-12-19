@@ -399,6 +399,8 @@ pub struct Vm {
     pub allow_locked_features: bool,
     /// Builtins whose unlock the scheduler has already proven (bit per index).
     pub proven_builtins: u128,
+    /// Language features the scheduler has already proven, by dependency index.
+    pub proven_features: u16,
     /// Set before loading any code. Observed units retain node-entry metadata
     /// and disable instruction fusion. Default compiled path is unchanged.
     pub observe_nodes: bool,
@@ -605,6 +607,7 @@ impl Vm {
             error_forgot_call: false,
             allow_locked_features: false,
             proven_builtins: 0,
+            proven_features: 0,
             observe_nodes: false,
             defer_functions: false,
             cache: CodeCache::default(),
@@ -675,25 +678,35 @@ impl Vm {
         let Some(budget) = &mut self.leaderboard_code else {
             return Ok(());
         };
-        let Some(mut remaining) = budget.remaining else {
+        let Some(remaining) = budget.remaining else {
             return Err(ValueError::new(LEADERBOARD_CODE_TOO_LARGE));
         };
         if !budget.modules.insert(name.into()) {
             return Ok(());
         }
-        let program = &self.codes[module as usize].program;
-        let mut pending = vec![program.root];
-        while let Some(id) = pending.pop() {
-            if remaining == 0 {
-                budget.remaining = None;
-                return Err(ValueError::new(LEADERBOARD_CODE_TOO_LARGE));
-            }
-            remaining -= 1;
-            // ForNode's binding pattern is separate from the native Node.slots.
-            pending.extend_from_slice(&program.nodes[id].children);
+        // Each node charges one unit; the walk fails on the first node the
+        // budget cannot cover, so it fails exactly when the tree is larger.
+        let size = self.codes[module as usize].program.tree_size;
+        budget.remaining = remaining.checked_sub(size);
+        match budget.remaining {
+            Some(_) => Ok(()),
+            None => Err(ValueError::new(LEADERBOARD_CODE_TOO_LARGE)),
         }
-        budget.remaining = Some(remaining);
-        Ok(())
+    }
+    /// Records that `dependency`, a builtin or feature requirement, passed its
+    /// unlock check in the current unlock generation.
+    pub(crate) fn prove(&mut self, dependency: &'static str) {
+        if let Some(index) = compile::DEPENDENCIES
+            .iter()
+            .position(|name| std::ptr::eq(*name, dependency))
+        {
+            self.proven_features |= 1 << index;
+        } else if let Some(index) = crate::ast::BUILTINS
+            .iter()
+            .position(|name| std::ptr::eq(*name, dependency))
+        {
+            self.proven_builtins |= 1 << index;
+        }
     }
     pub fn load(&mut self, name: &str) -> Result<u32> {
         if let Some(id) = self.loaded.get(name) {
@@ -1118,19 +1131,36 @@ impl Vm {
         });
         if dependency != 0 {
             let origin = self.codes[module as usize].origin as usize;
-            let seen = &mut self.codes[origin].seen[node as usize];
-            if *seen == 0 {
-                *seen = 1;
-                if !self.allow_locked_features {
-                    thread.dependencies.push((
-                        compile::DEPENDENCIES[dependency as usize],
-                        Location {
-                            module,
-                            node: node as usize,
-                        },
-                    ));
-                }
+            if self.codes[origin].seen[node as usize] == 0 {
+                self.first_entry(thread, module, origin, node, dependency);
             }
+        }
+    }
+    /// Marks an original node seen and queues its unlock requirement. Runs
+    /// once per node, so it stays out of the interpreter loop.
+    #[cold]
+    #[inline(never)]
+    fn first_entry(
+        &mut self,
+        thread: &mut Thread,
+        module: u32,
+        origin: usize,
+        node: u32,
+        dependency: u8,
+    ) {
+        self.codes[origin].seen[node as usize] = 1;
+        // A feature proven in this unlock generation passes its check without
+        // effect, so it need not be queued again.
+        if !self.allow_locked_features
+            && (self.observe_nodes || self.proven_features & (1 << dependency) == 0)
+        {
+            thread.dependencies.push((
+                compile::DEPENDENCIES[dependency as usize],
+                Location {
+                    module,
+                    node: node as usize,
+                },
+            ));
         }
     }
     fn literal(&mut self, module: u32, node: u32, host: &impl Host) -> Result<Value> {
@@ -1227,6 +1257,50 @@ mod port_tests {
             vm.codes[e.location.module as usize].program.nodes[e.location.node].form,
             Form::Function { .. }
         )));
+    }
+    /// The leaderboard budget charges each module's tree once, failing exactly
+    /// when the modules loaded so far exceed it.
+    #[test]
+    fn leaderboard_budget_fails_exactly_past_the_tree_size() {
+        let main = "import child
+x = 1
+for i in range(3):
+    x = x + child.value
+";
+        // The test host serves `child` with this source.
+        let child = "value = 5
+";
+        let size = |source: &str| {
+            let units: Vec<u16> = source.encode_utf16().collect();
+            crate::parse::parse(&units, &Environment::default())
+                .unwrap()
+                .tree_size
+        };
+        let (main_size, child_size) = (size(main), size(child));
+        assert!(main_size > 1 && child_size > 1);
+        let run = |budget: usize| {
+            let mut vm = Vm::new(
+                BTreeMap::from([("main".into(), main.encode_utf16().collect())]),
+                Environment::default(),
+            );
+            vm.set_leaderboard_node_limit(Some(budget));
+            let mut thread = vm.start("main", MonoRandom::new(9), 0.0, 0).unwrap();
+            if let Some(error) = thread.error.take() {
+                return Some(error.key);
+            }
+            let mut host = Observer::default();
+            match vm.step(&mut thread, 1e6, &mut host) {
+                Err(error) => Some(error.key),
+                Ok(()) => None,
+            }
+        };
+        assert_eq!(run(main_size + child_size), None);
+        assert_eq!(
+            run(main_size + child_size - 1),
+            Some(LEADERBOARD_CODE_TOO_LARGE)
+        );
+        assert_eq!(run(main_size), Some(LEADERBOARD_CODE_TOO_LARGE));
+        assert_eq!(run(main_size - 1), Some(LEADERBOARD_CODE_TOO_LARGE));
     }
     #[derive(Default)]
     struct Observer {
