@@ -1,7 +1,7 @@
 use crate::extract::{Bundle, digest};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::IsTerminal,
     path::{Path, PathBuf},
@@ -18,6 +18,7 @@ use tfwr_sim::run;
 const HELP: &str = "\
 Simulate scripts from The Farmer Was Replaced without the game.
 \nUsage:
+  tfwr-sim                 Open the web UI (as does double-clicking the program).
   tfwr-sim script.py [options]
   tfwr-sim ui [--port N] [--no-open] [asset options]
   tfwr-sim extract [--game-root PATH] [--assets-dir PATH]
@@ -101,11 +102,20 @@ struct Options {
 }
 
 pub(crate) fn dispatch(args: &[String]) -> ExitCode {
-    if args.is_empty()
-        || args
-            .iter()
-            .take_while(|arg| *arg != "--")
-            .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    if args.is_empty() {
+        // Started with no arguments, as by double-clicking: open the web UI.
+        // Keep the console open on failure so the message can be read.
+        return crate::ui::command(&[]).unwrap_or_else(|error| {
+            eprintln!("tfwr-sim: {error}");
+            eprintln!("Press Enter to close.");
+            let _ = std::io::stdin().read_line(&mut String::new());
+            ExitCode::FAILURE
+        });
+    }
+    if args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
     {
         println!("{HELP}");
         return ExitCode::SUCCESS;
@@ -675,6 +685,14 @@ fn list_command(args: &[String]) -> Result<ExitCode, String> {
 
 /// Sorted names of enabled leaderboards, items or unlocks in a bundle.
 pub(crate) fn catalogue_names(bundle: &Bundle, option: &str) -> Result<Vec<String>, String> {
+    Ok(catalogue_records(bundle, option)?.into_keys().collect())
+}
+
+/// The enabled leaderboard, item or unlock records of a bundle, by name.
+pub(crate) fn catalogue_records(
+    bundle: &Bundle,
+    option: &str,
+) -> Result<BTreeMap<String, Value>, String> {
     let (kind, key) = match option {
         "leaderboards" => ("LeaderboardSO", "leaderboardName"),
         "items" => ("ItemSO", "itemName"),
@@ -685,15 +703,16 @@ pub(crate) fn catalogue_names(bundle: &Bundle, option: &str) -> Result<Vec<Strin
     let rows = data["objects"]
         .as_array()
         .ok_or("invalid asset catalogue")?;
-    let names: BTreeSet<String> = rows
+    Ok(rows
         .iter()
         .filter(|row| row["type"] == kind)
         .map(|row| &row["fields"])
         .filter(|fields| fields["enabled"] != false && fields["enabled"] != 0)
-        .filter_map(|fields| fields[key].as_str().filter(|name| !name.is_empty()))
-        .map(str::to_owned)
-        .collect();
-    Ok(names.into_iter().collect())
+        .filter_map(|fields| {
+            let name = fields[key].as_str().filter(|name| !name.is_empty())?;
+            Some((name.to_owned(), fields.clone()))
+        })
+        .collect())
 }
 
 fn print_report(report: &Value) {

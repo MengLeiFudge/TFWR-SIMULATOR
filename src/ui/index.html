@@ -6,698 +6,256 @@
 <title>TFWR Simulator</title>
 <style>
 :root {
-  color-scheme: light;
+  color-scheme: light dark;
   --bg: #f6f6f4;
-  --surface-1: #ffffff;
-  --surface-2: #f0f0ee;
-  --border: #e2e2df;
-  --text-primary: #191919;
-  --text-secondary: #666666;
-  --series-1: #257de0;
-  --series-1-hover: #1b63b5;
-  --baseline: #191919;
-  --good: #0aac23;
-  --critical: #dc3c3d;
-  --warning: #fbb315;
+  --surface: #ffffff;
+  --border: #dcdcd8;
+  --text: #191919;
+  --muted: #666666;
   --accent: #257de0;
-  --focus: #257de0;
+  --good: #0a8a1f;
+  --bad: #c93334;
 }
 @media (prefers-color-scheme: dark) {
-  :root:where(:not([data-theme="light"])) {
-    color-scheme: dark;
+  :root {
     --bg: #111111;
-    --surface-1: #191919;
-    --surface-2: #222222;
-    --border: #2e2e2e;
-    --text-primary: #efefef;
-    --text-secondary: #9c9c9c;
-    --series-1: #338ced;
-    --series-1-hover: #5aa3f2;
-    --baseline: #efefef;
+    --surface: #1a1a1a;
+    --border: #303030;
+    --text: #efefef;
+    --muted: #9c9c9c;
     --accent: #338ced;
-    --focus: #338ced;
+    --good: #3cc35a;
+    --bad: #f06364;
   }
-}
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --bg: #111111;
-  --surface-1: #191919;
-  --surface-2: #222222;
-  --border: #2e2e2e;
-  --text-primary: #efefef;
-  --text-secondary: #9c9c9c;
-  --series-1: #338ced;
-  --series-1-hover: #5aa3f2;
-  --baseline: #efefef;
-  --accent: #338ced;
-  --focus: #338ced;
 }
 * { box-sizing: border-box; }
 body {
-  margin: 0; background: var(--bg); color: var(--text-primary);
-  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
-header {
-  display: flex; align-items: center; gap: 16px; padding: 12px 20px;
-  border-bottom: 1px solid var(--border); background: var(--surface-1);
+main { max-width: 920px; margin: 0 auto; padding: 24px 20px 48px; }
+h1 { font-size: 18px; font-weight: 600; margin: 0 0 16px; }
+textarea {
+  width: 100%;
+  height: 52vh;
+  min-height: 240px;
+  resize: vertical;
+  padding: 12px 14px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: 13.5px/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  tab-size: 4;
+  white-space: pre;
 }
-header h1 { font-size: 16px; margin: 0; font-weight: 650; }
-header .meta { color: var(--text-secondary); font-size: 12px; flex: 1; }
-.layout { display: grid; grid-template-columns: 340px 1fr; gap: 16px; padding: 16px 20px; align-items: start; }
-@media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
-.panel { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-.panel + .panel { margin-top: 16px; }
-.panel h2 { font-size: 13px; margin: 0 0 12px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--text-secondary); }
-label { display: block; font-size: 12px; color: var(--text-secondary); margin: 10px 0 4px; }
-input[type=text], input[type=number], select, textarea {
-  width: 100%; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border);
-  background: var(--surface-2); color: var(--text-primary); font: inherit;
+textarea:focus, select:focus, input:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin: 14px 0; }
+label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+select, input {
+  height: 36px;
+  padding: 0 10px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
 }
-textarea { font-family: ui-monospace, Consolas, monospace; font-size: 12px; min-height: 90px; resize: vertical; }
-input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
-.row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.check { display: flex; align-items: center; gap: 8px; margin: 10px 0 0; color: var(--text-primary); font-size: 13px; }
-.check small { color: var(--text-secondary); display: block; font-size: 11px; }
-.tabs { display: flex; gap: 4px; background: var(--surface-2); border-radius: 7px; padding: 3px; }
-.tabs button { flex: 1; border: 0; background: transparent; color: var(--text-secondary); padding: 5px; border-radius: 5px; cursor: pointer; font: inherit; font-size: 12px; }
-.tabs button[aria-selected=true] { background: var(--surface-1); color: var(--text-primary); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
-button.primary, button.secondary {
-  border-radius: 7px; padding: 8px 14px; font: inherit; font-weight: 600; cursor: pointer; border: 1px solid transparent;
+select { min-width: 240px; }
+input { width: 110px; }
+button {
+  height: 36px;
+  min-width: 96px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
 }
-button.primary { background: var(--accent); color: #fff; width: 100%; margin-top: 16px; padding: 10px; }
-button.primary.stop { background: var(--critical); }
-button.secondary { background: var(--surface-2); color: var(--text-primary); border-color: var(--border); font-weight: 500; font-size: 12px; padding: 6px 10px; }
-button:disabled { opacity: .5; cursor: default; }
-.hint { font-size: 11px; color: var(--text-secondary); margin-top: 4px; }
-.hidden { display: none !important; }
-.message { padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; border: 1px solid var(--border); background: var(--surface-2); }
-.message.error { border-color: var(--critical); }
-.message pre { margin: 6px 0 0; white-space: pre-wrap; font-size: 12px; }
-.progress { height: 6px; background: var(--surface-2); border-radius: 3px; overflow: hidden; margin: 6px 0 4px; }
-.progress div { height: 100%; width: 0; background: var(--series-1); transition: width .15s; }
-.status-line { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-secondary); }
-.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-top: 14px; }
-.tile { background: var(--surface-2); border-radius: 8px; padding: 10px 12px; }
-.tile .k { font-size: 11px; color: var(--text-secondary); }
-.tile .v { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 2px; }
-.tile .d { font-size: 11px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
-.chart-wrap { position: relative; margin-top: 8px; }
-#hist { width: 100%; height: 220px; display: block; }
-.tooltip {
-  position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
-  border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 4px 12px rgba(0,0,0,.15); white-space: nowrap;
-}
-.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
-.toolbar .spacer { flex: 1; }
-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); font-size: 13px; }
-th { font-size: 11px; color: var(--text-secondary); font-weight: 600; cursor: pointer; user-select: none; position: sticky; top: 0; background: var(--surface-1); }
-th.num, td.num { text-align: right; }
-tbody tr { cursor: pointer; }
-tbody tr:hover { background: var(--surface-2); }
-tbody tr.selected { background: var(--surface-2); box-shadow: inset 3px 0 0 var(--accent); }
-.table-wrap { max-height: 520px; overflow: auto; }
-.badge { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
-.badge::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--good); }
-.badge.fail::before { background: var(--critical); border-radius: 1px; transform: rotate(45deg); }
-.reason { color: var(--text-secondary); font-size: 12px; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.failures { margin: 10px 0 0; padding: 0; list-style: none; }
-.failures li { font-size: 13px; padding: 4px 0; }
-.failures code { font-size: 12px; }
-.detail pre { background: var(--surface-2); border-radius: 6px; padding: 10px; max-height: 320px; overflow: auto; font-size: 12px; margin: 6px 0 0; white-space: pre-wrap; }
-.detail dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; font-size: 13px; }
-.detail dt { color: var(--text-secondary); }
-.detail dd { margin: 0; font-variant-numeric: tabular-nums; }
-.empty { color: var(--text-secondary); text-align: center; padding: 40px 0; }
-.legend-note { font-size: 11px; color: var(--text-secondary); margin-top: 4px; }
+button.stop { background: var(--bad); }
+.hint { color: var(--muted); font-size: 13px; margin-left: auto; align-self: center; }
+.bar { height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; }
+.bar > div { height: 100%; width: 0; background: var(--accent); }
+#status { margin: 10px 0 0; color: var(--muted); }
+.error { color: var(--bad); white-space: pre-wrap; }
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 16px 0; }
+.stat { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+.stat span { display: block; color: var(--muted); font-size: 13px; }
+.stat b { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+ul { margin: 8px 0 0; padding-left: 20px; }
+li { margin: 4px 0; }
+.seeds { color: var(--muted); }
+[hidden] { display: none !important; }
 </style>
 </head>
 <body>
-<header>
+<main>
   <h1>TFWR Simulator</h1>
-  <div class="meta" id="meta">Loading…</div>
-  <button class="secondary" id="theme" title="Toggle light/dark">Theme</button>
-</header>
-
-<div class="layout">
-  <aside>
-    <form class="panel" id="form" autocomplete="off">
-      <h2>Scripts</h2>
-      <div class="tabs" role="tablist">
-        <button type="button" role="tab" data-source="folder" aria-selected="true">Folder</button>
-        <button type="button" role="tab" data-source="files" aria-selected="false">Upload</button>
-      </div>
-      <div id="source-folder">
-        <label for="folder">Folder (a game save or any folder of .py files)</label>
-        <input type="text" id="folder" list="saves" placeholder="…\Saves\Save0">
-        <datalist id="saves"></datalist>
-        <div class="hint">Re-read on every run, so edits in the game or your editor are picked up.</div>
-      </div>
-      <div id="source-files" class="hidden">
-        <label for="upload">Script files</label>
-        <input type="file" id="upload" accept=".py" multiple>
-        <div class="hint" id="upload-hint">Choose every module the entry imports.</div>
-      </div>
-      <label for="entry">Entry script</label>
-      <select id="entry"><option value="">—</option></select>
-
-      <h2 style="margin-top:18px">Scenario</h2>
-      <label for="board">Leaderboard</label>
-      <select id="board"></select>
-      <div id="sim-box" class="hidden">
-        <label for="sim">Starting state (JSON: items, unlocks, globals, achievement_hats)</label>
-        <textarea id="sim" spellcheck="false" placeholder='{"items": {"hay": 100}, "unlocks": ["speed"]}'></textarea>
-      </div>
-
-      <h2 style="margin-top:18px">Seeds</h2>
-      <div class="row">
-        <div><label for="seed">First seed</label><input type="number" id="seed" min="0" value="1"></div>
-        <div><label for="count">Seeds</label><input type="number" id="count" min="1" value="100"></div>
-      </div>
-      <div class="row">
-        <div><label for="jobs">Workers</label><input type="number" id="jobs" min="0" placeholder="all"></div>
-        <div><label for="maxs">Time limit (sim s)</label><input type="number" id="maxs" min="0" step="any" placeholder="none"></div>
-      </div>
-      <label class="check"><input type="checkbox" id="mining"> Mining DLC</label>
-      <label class="check"><input type="checkbox" id="repeatable">
-        <span>Repeatable worlds<small>Same seed, same world: use for A/B comparisons. The game uses random entropy.</small></span></label>
-      <button type="submit" class="primary" id="run">Run</button>
-    </form>
-  </aside>
-
-  <main>
-    <div id="notice"></div>
-    <section class="panel" id="summary-panel">
-      <div class="toolbar">
-        <h2 style="margin:0;text-transform:none;letter-spacing:0;font-size:14px;color:var(--text-primary)" id="run-title">Results</h2>
-        <span class="spacer"></span>
-        <button type="button" class="secondary" id="baseline-btn" disabled title="Compare later runs against this one">Set as baseline</button>
-        <button type="button" class="secondary" id="csv-btn" disabled>CSV</button>
-        <button type="button" class="secondary" id="json-btn" disabled>JSON</button>
-      </div>
-      <div class="progress"><div id="bar"></div></div>
-      <div class="status-line"><span id="progress-text">No run yet.</span><span id="speed-text"></span></div>
-      <div class="tiles" id="tiles"></div>
-      <div class="chart-wrap">
-        <canvas id="hist" role="img" aria-label="Histogram of simulated times for passing seeds"></canvas>
-        <div class="tooltip hidden" id="tip"></div>
-      </div>
-      <div class="legend-note" id="hist-note"></div>
-      <ul class="failures" id="failures"></ul>
-    </section>
-
-    <section class="panel">
-      <div class="toolbar">
-        <div class="tabs" role="tablist" id="filter" style="width:260px">
-          <button type="button" data-filter="all" aria-selected="true">All</button>
-          <button type="button" data-filter="pass" aria-selected="false">Passed</button>
-          <button type="button" data-filter="fail" aria-selected="false">Failed</button>
-        </div>
-        <span class="hint" id="range-filter"></span>
-        <span class="spacer"></span>
-        <span class="hint" id="row-count"></span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr>
-            <th data-sort="seed" class="num">Seed</th>
-            <th data-sort="passed">Result</th>
-            <th data-sort="ns" class="num">Simulated time</th>
-            <th data-sort="ops" class="num">Operations</th>
-            <th data-sort="drones" class="num">Drones</th>
-            <th data-sort="wall" class="num">Wall</th>
-            <th>Details</th>
-          </tr></thead>
-          <tbody id="rows"><tr><td colspan="7" class="empty">Run a script to see per-seed results.</td></tr></tbody>
-        </table>
-      </div>
-      <div style="text-align:center;margin-top:8px"><button type="button" class="secondary hidden" id="more">Show more</button></div>
-    </section>
-
-    <section class="panel detail hidden" id="detail"></section>
-  </main>
-</div>
-
+  <textarea id="code" spellcheck="false" autocomplete="off" aria-label="Script"
+    placeholder="Paste your script here"></textarea>
+  <div class="controls">
+    <label>Leaderboard <select id="board"></select></label>
+    <label>Seeds <input id="count" type="number" min="1" value="100"></label>
+    <button id="run" type="button">Run</button>
+    <span class="hint">Ctrl+Enter runs</span>
+  </div>
+  <div class="bar" id="bar" hidden><div></div></div>
+  <p id="status"></p>
+  <section id="results" hidden>
+    <div class="stats">
+      <div class="stat"><span>Mean</span><b id="mean"></b></div>
+      <div class="stat"><span>Median</span><b id="median"></b></div>
+      <div class="stat"><span>Best</span><b id="best"></b></div>
+      <div class="stat"><span>Worst</span><b id="worst"></b></div>
+    </div>
+    <div id="failures" hidden>
+      <strong class="error">Failed seeds</strong>
+      <ul id="failure-list"></ul>
+    </div>
+  </section>
+</main>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const state = {
-  source: "folder", files: {}, run: null, rows: [], polling: null,
-  sort: { key: "seed", dir: 1 }, filter: "all", range: null, shown: 300,
-  baseline: null, selected: null, info: null,
-};
+const code = $("code"), board = $("board"), count = $("count"), runButton = $("run");
+let run = null;
 
-// ---------- formatting ----------
-function clock(seconds) {
-  if (!isFinite(seconds)) return "—";
-  const ms = Math.round(seconds * 1000);
-  const m = Math.floor(ms / 60000), rest = ms % 60000;
-  const s = (rest / 1000).toFixed(3).padStart(6, "0");
-  return m ? `${m}:${s}` : `${(rest / 1000).toFixed(3)} s`;
-}
-const secs = (row) => (row.ns ?? 0) / 1e9;
-function delta(value, base) {
-  if (base == null || !isFinite(base)) return "";
-  const d = value - base;
-  const sign = d > 0 ? "+" : d < 0 ? "−" : "±";
-  return `${sign}${Math.abs(d).toFixed(3)} s vs baseline`;
-}
-function esc(text) {
-  return String(text ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
-function percentile(sorted, q) {
-  if (!sorted.length) return NaN;
-  const rank = q * (sorted.length - 1), lo = Math.floor(rank), hi = Math.ceil(rank);
-  return sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo);
-}
-function stats(rows) {
-  const times = rows.filter((r) => r.passed).map(secs).sort((a, b) => a - b);
-  const mean = times.reduce((a, b) => a + b, 0) / (times.length || 1);
-  return {
-    total: rows.length, passed: times.length, times,
-    mean: times.length ? mean : NaN,
-    median: percentile(times, 0.5), p10: percentile(times, 0.1), p90: percentile(times, 0.9),
-    best: times[0] ?? NaN, worst: times[times.length - 1] ?? NaN,
-    sd: times.length ? Math.sqrt(times.reduce((a, t) => a + (t - mean) ** 2, 0) / times.length) : NaN,
-  };
+code.value = localStorage.getItem("code") || "";
+count.value = localStorage.getItem("count") || "100";
+code.addEventListener("input", () => localStorage.setItem("code", code.value));
+count.addEventListener("change", () => localStorage.setItem("count", count.value));
+board.addEventListener("change", () => localStorage.setItem("board", board.value));
+
+// Tab indents instead of leaving the editor.
+code.addEventListener("keydown", (event) => {
+  if (event.key === "Tab" && !event.ctrlKey && !event.altKey) {
+    event.preventDefault();
+    document.execCommand("insertText", false, "    ");
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+    event.preventDefault();
+    runButton.click();
+  }
+});
+
+function title(name) {
+  return name.split("_").map((word) => word[0].toUpperCase() + word.slice(1)).join(" ");
 }
 
-// ---------- API ----------
+// Simulated nanoseconds as the game shows times: m:ss.sss, or s.sss s.
+function time(ns) {
+  const total = ns / 1e9;
+  if (total < 60) return total.toFixed(3) + " s";
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = (total % 60).toFixed(3).padStart(6, "0");
+  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${seconds}` : `${minutes}:${seconds}`;
+}
+
 async function api(path, body) {
-  const options = body === undefined ? {} : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  };
-  const response = await fetch(path, options);
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || response.statusText);
-  return data;
-}
-
-function notice(html, error = false) {
-  $("notice").innerHTML = html ? `<div class="message${error ? " error" : ""}">${html}</div>` : "";
-}
-
-// ---------- form ----------
-const saved = JSON.parse(localStorage.getItem("tfwr-sim-form") || "{}");
-function persist() {
-  const values = {};
-  for (const id of ["folder", "board", "sim", "seed", "count", "jobs", "maxs"]) values[id] = $(id).value;
-  for (const id of ["mining", "repeatable"]) values[id] = $(id).checked;
-  values.entry = $("entry").value;
-  values.source = state.source;
-  localStorage.setItem("tfwr-sim-form", JSON.stringify(values));
-}
-
-function setEntries(names, preferred) {
-  const select = $("entry");
-  select.innerHTML = names.length ? "" : '<option value="">No scripts found</option>';
-  for (const name of names) select.add(new Option(name + ".py", name));
-  const board = $("board").value;
-  if (preferred && names.includes(preferred)) select.value = preferred;
-  else if (board && names.includes(board)) select.value = board;
-}
-
-let folderTimer = null;
-async function loadFolder() {
-  const path = $("folder").value.trim();
-  if (!path) return setEntries([]);
-  try {
-    const data = await api("/api/folder?path=" + encodeURIComponent(path));
-    setEntries(data.scripts, $("entry").value || saved.entry);
-    notice("");
-  } catch (error) {
-    setEntries([]);
-    notice(esc(error.message), true);
-  }
-}
-
-function setSource(kind) {
-  state.source = kind;
-  for (const tab of document.querySelectorAll("[data-source]")) tab.setAttribute("aria-selected", String(tab.dataset.source === kind));
-  $("source-folder").classList.toggle("hidden", kind !== "folder");
-  $("source-files").classList.toggle("hidden", kind !== "files");
-  if (kind === "folder") loadFolder();
-  else setEntries(Object.keys(state.files).sort(), saved.entry);
-}
-
-async function init() {
-  const info = state.info = await api("/api/info");
-  $("meta").textContent = `v${info.version} · game data ${info.asset_sha256.slice(0, 12)} · ${info.cpus} CPUs`;
-  const board = $("board");
-  for (const name of info.leaderboards) board.add(new Option(name, name));
-  board.add(new Option("Custom simulation…", ""));
-  for (const save of info.saves) $("saves").append(new Option(save.name, save.path));
-  for (const id of ["folder", "sim", "seed", "count", "jobs", "maxs"]) if (saved[id] != null) $(id).value = saved[id];
-  for (const id of ["mining", "repeatable"]) $(id).checked = !!saved[id];
-  board.value = saved.board ?? "hay_single";
-  if (board.selectedIndex < 0) board.selectedIndex = 0;
-  if (!$("folder").value && info.saves.length) $("folder").value = info.saves[0].path;
-  $("jobs").placeholder = `all (${info.cpus})`;
-  $("sim-box").classList.toggle("hidden", board.value !== "");
-  setSource(saved.source === "files" ? "folder" : (saved.source || "folder"));
-}
-
-document.querySelectorAll("[data-source]").forEach((tab) => tab.addEventListener("click", () => setSource(tab.dataset.source)));
-$("folder").addEventListener("input", () => { clearTimeout(folderTimer); folderTimer = setTimeout(loadFolder, 250); });
-$("board").addEventListener("change", () => $("sim-box").classList.toggle("hidden", $("board").value !== ""));
-$("upload").addEventListener("change", async (event) => {
-  state.files = {};
-  for (const file of event.target.files) {
-    if (file.name.endsWith(".py") && file.name !== "__builtins__.py") state.files[file.name.slice(0, -3)] = await file.text();
-  }
-  $("upload-hint").textContent = `${Object.keys(state.files).length} script(s) loaded.`;
-  setEntries(Object.keys(state.files).sort(), saved.entry);
-});
-$("theme").addEventListener("click", () => {
-  const root = document.documentElement;
-  const dark = getComputedStyle(root).colorScheme === "dark";
-  root.dataset.theme = dark ? "light" : "dark";
-  localStorage.setItem("tfwr-sim-theme", root.dataset.theme);
-  draw();
-});
-if (localStorage.getItem("tfwr-sim-theme")) document.documentElement.dataset.theme = localStorage.getItem("tfwr-sim-theme");
-
-$("form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (state.run && state.running) {
-    await api(`/api/runs/${state.run.id}/stop`, {}).catch(() => {});
-    return;
-  }
-  persist();
-  const entry = $("entry").value;
-  if (!entry) return notice("Choose an entry script.", true);
-  const source = state.source === "folder"
-    ? { kind: "folder", path: $("folder").value.trim(), entry }
-    : { kind: "files", files: state.files, entry };
-  const body = {
-    source, leaderboard: $("board").value || null, simulation: $("board").value ? null : $("sim").value,
-    seed: $("seed").value, count: $("count").value, jobs: $("jobs").value,
-    max_seconds: parseFloat($("maxs").value) || null,
-    mining: $("mining").checked, repeatable: $("repeatable").checked,
-  };
-  try {
-    const started = await api("/api/runs", body);
-    if (started.parse_error) {
-      const e = started.parse_error, at = e.location || {};
-      return notice(`<strong>${esc(e.key)}</strong> in ${esc(e.module)}.py line ${esc(at.line)}<pre>${esc(at.source_line)}</pre>`, true);
-    }
-    notice("");
-    startRun(started);
-  } catch (error) {
-    notice(esc(error.message), true);
-  }
-});
-
-// ---------- run lifecycle ----------
-function startRun(run) {
-  state.run = run; state.rows = []; state.range = null; state.selected = null; state.shown = 300;
-  state.running = true;
-  $("detail").classList.add("hidden");
-  $("run").textContent = "Stop"; $("run").classList.add("stop");
-  const scenario = run.leaderboard || "custom simulation";
-  $("run-title").textContent = `${run.entry}.py · ${scenario} · seeds ${run.first_seed}–${run.first_seed + run.count - 1}`;
-  for (const id of ["baseline-btn", "csv-btn", "json-btn"]) $(id).disabled = true;
-  poll();
-}
-
-async function poll() {
-  const run = state.run;
-  let data;
-  try {
-    data = await api(`/api/runs/${run.id}?since=${state.rows.length}`);
-  } catch (error) {
-    notice(esc(error.message), true);
-    return finish();
-  }
-  if (run !== state.run) return;
-  state.rows.push(...data.rows);
-  const pct = data.total ? (100 * data.done) / data.total : 0;
-  $("bar").style.width = pct + "%";
-  const failed = state.rows.filter((r) => !r.passed).length;
-  $("progress-text").textContent = `${data.done} / ${data.total} seeds · ${failed} failed · ${data.state}`;
-  $("speed-text").textContent = `${data.wall_seconds.toFixed(2)} s wall · ${data.workers} workers · ${(data.done / Math.max(data.wall_seconds, 1e-6)).toFixed(0)} runs/s`;
-  render();
-  if (data.state === "running" || data.state === "stopping") {
-    state.polling = setTimeout(poll, data.rows.length ? 150 : 300);
-  } else finish();
-}
-
-function finish() {
-  state.running = false;
-  $("run").textContent = "Run"; $("run").classList.remove("stop");
-  for (const id of ["baseline-btn", "csv-btn", "json-btn"]) $(id).disabled = !state.rows.length;
-}
-
-// ---------- rendering ----------
-function render() {
-  renderTiles();
-  draw();
-  renderFailures();
-  renderTable();
-}
-
-function renderTiles() {
-  const s = stats(state.rows), b = state.baseline;
-  const tile = (k, v, d = "") => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="d">${d}</div></div>`;
-  const passRate = s.total ? `${((100 * s.passed) / s.total).toFixed(1)}%` : "";
-  $("tiles").innerHTML = [
-    tile("Passed", `${s.passed}/${s.total}`, passRate),
-    tile("Mean", clock(s.mean), b ? delta(s.mean, b.mean) : (isFinite(s.sd) ? `sd ${s.sd.toFixed(3)} s` : "")),
-    tile("Median", clock(s.median), b ? delta(s.median, b.median) : ""),
-    tile("P90", clock(s.p90), b ? delta(s.p90, b.p90) : `p10 ${clock(s.p10)}`),
-    tile("Best", clock(s.best), b ? delta(s.best, b.best) : ""),
-    tile("Worst", clock(s.worst), b ? delta(s.worst, b.worst) : ""),
-  ].join("");
-}
-
-let bins = [];
-function draw() {
-  const canvas = $("hist"), ctx = canvas.getContext("2d");
-  const css = getComputedStyle(document.documentElement);
-  const color = (name) => css.getPropertyValue(name).trim();
-  const width = canvas.clientWidth, height = canvas.clientHeight, dpr = window.devicePixelRatio || 1;
-  canvas.width = width * dpr; canvas.height = height * dpr;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, width, height);
-  const times = stats(state.rows).times;
-  bins = [];
-  const pad = { l: 44, r: 12, t: 10, b: 26 };
-  ctx.font = "11px system-ui, sans-serif";
-  if (!times.length) {
-    ctx.fillStyle = color("--text-secondary");
-    ctx.textAlign = "center";
-    ctx.fillText(state.rows.length ? "No passing seeds to chart." : "Simulated-time distribution appears here.", width / 2, height / 2);
-    $("hist-note").textContent = "";
-    return;
-  }
-  let lo = times[0], hi = times[times.length - 1];
-  if (state.baseline && isFinite(state.baseline.median)) { lo = Math.min(lo, state.baseline.median); hi = Math.max(hi, state.baseline.median); }
-  if (hi - lo < 1e-6) { lo -= 0.5; hi += 0.5; }
-  const count = Math.max(1, Math.min(40, Math.ceil(Math.sqrt(times.length) * 1.5)));
-  const step = (hi - lo) / count;
-  const counts = new Array(count).fill(0);
-  for (const t of times) counts[Math.min(count - 1, Math.floor((t - lo) / step))]++;
-  const max = Math.max(...counts);
-  const plotW = width - pad.l - pad.r, plotH = height - pad.t - pad.b;
-  const x = (t) => pad.l + ((t - lo) / (hi - lo)) * plotW;
-  // gridlines + y labels (recessive)
-  ctx.strokeStyle = color("--border"); ctx.fillStyle = color("--text-secondary"); ctx.lineWidth = 1;
-  ctx.textAlign = "right"; ctx.textBaseline = "middle";
-  const ticks = niceTicks(max);
-  for (const v of ticks) {
-    const y = pad.t + plotH - (v / max) * plotH;
-    ctx.beginPath(); ctx.moveTo(pad.l, Math.round(y) + .5); ctx.lineTo(width - pad.r, Math.round(y) + .5); ctx.stroke();
-    ctx.fillText(String(v), pad.l - 6, y);
-  }
-  // bars: 2px gap, 4px rounded tops anchored on the baseline
-  for (let i = 0; i < count; i++) {
-    const x0 = x(lo + i * step) + 1, x1 = x(lo + (i + 1) * step) - 1;
-    const h = (counts[i] / max) * plotH;
-    const y0 = pad.t + plotH - h;
-    const active = state.range && state.range[0] === i;
-    bins.push({ x0, x1, from: lo + i * step, to: lo + (i + 1) * step, n: counts[i], i });
-    if (!counts[i]) continue;
-    ctx.fillStyle = active || hover === i ? color("--series-1-hover") : color("--series-1");
-    const r = Math.min(4, (x1 - x0) / 2, h);
-    ctx.beginPath();
-    ctx.moveTo(x0, pad.t + plotH); ctx.lineTo(x0, y0 + r); ctx.quadraticCurveTo(x0, y0, x0 + r, y0);
-    ctx.lineTo(x1 - r, y0); ctx.quadraticCurveTo(x1, y0, x1, y0 + r); ctx.lineTo(x1, pad.t + plotH); ctx.closePath();
-    ctx.fill();
-  }
-  // x labels
-  ctx.textAlign = "center"; ctx.textBaseline = "top"; ctx.fillStyle = color("--text-secondary");
-  const labels = Math.max(2, Math.min(6, Math.floor(plotW / 110)));
-  for (let i = 0; i <= labels; i++) {
-    const t = lo + ((hi - lo) * i) / labels;
-    ctx.textAlign = i === 0 ? "left" : i === labels ? "right" : "center";
-    ctx.fillText(clock(t), x(t), pad.t + plotH + 8);
-  }
-  // baseline median marker
-  if (state.baseline && isFinite(state.baseline.median)) {
-    const bx = Math.round(x(state.baseline.median)) + .5;
-    ctx.strokeStyle = color("--baseline"); ctx.setLineDash([4, 3]); ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.moveTo(bx, pad.t); ctx.lineTo(bx, pad.t + plotH); ctx.stroke(); ctx.setLineDash([]);
-    ctx.fillStyle = color("--text-primary"); ctx.textAlign = bx > width - 120 ? "right" : "left"; ctx.textBaseline = "top";
-    ctx.fillText("baseline median", bx + (ctx.textAlign === "left" ? 5 : -5), pad.t);
-  }
-  $("hist-note").textContent = `Simulated time of ${times.length} passing seed(s). Click a bar to filter the table.`;
-}
-
-function niceTicks(max) {
-  const raw = max / 4, mag = 10 ** Math.floor(Math.log10(Math.max(raw, 1)));
-  const step = Math.max(1, [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw) || mag);
-  const out = [];
-  for (let v = step; v <= max; v += step) out.push(v);
-  return out;
-}
-
-let hover = -1;
-$("hist").addEventListener("mousemove", (event) => {
-  const rect = event.target.getBoundingClientRect(), mx = event.clientX - rect.left;
-  const bin = bins.find((b) => mx >= b.x0 - 1 && mx <= b.x1 + 1);
-  const tip = $("tip");
-  if (!bin) { tip.classList.add("hidden"); if (hover !== -1) { hover = -1; draw(); } return; }
-  if (hover !== bin.i) { hover = bin.i; draw(); }
-  tip.innerHTML = `<strong>${bin.n}</strong> seed(s)<br>${clock(bin.from)} – ${clock(bin.to)}`;
-  tip.classList.remove("hidden");
-  const left = Math.min(mx + 12, rect.width - tip.offsetWidth - 4);
-  tip.style.left = left + "px"; tip.style.top = (event.clientY - rect.top - 10) + "px";
-});
-$("hist").addEventListener("mouseleave", () => { $("tip").classList.add("hidden"); hover = -1; draw(); });
-$("hist").addEventListener("click", () => {
-  const bin = bins[hover];
-  state.range = bin && (!state.range || state.range[0] !== bin.i) ? [bin.i, bin.from, bin.to] : null;
-  state.shown = 300;
-  draw(); renderTable();
-});
-
-function renderFailures() {
-  const groups = new Map();
-  for (const row of state.rows) if (!row.passed) {
-    const key = row.reason || row.status;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(row.seed);
-  }
-  for (const seeds of groups.values()) seeds.sort((a, b) => a - b);
-  $("failures").innerHTML = [...groups].sort((a, b) => b[1].length - a[1].length).map(([reason, seeds]) =>
-    `<li><span class="badge fail">${seeds.length} failed</span> · <code>${esc(reason)}</code> <span class="hint">seeds ${seeds.slice(0, 10).join(", ")}${seeds.length > 10 ? ", …" : ""}</span></li>`).join("");
-}
-
-function visibleRows() {
-  let rows = state.rows;
-  if (state.filter === "pass") rows = rows.filter((r) => r.passed);
-  if (state.filter === "fail") rows = rows.filter((r) => !r.passed);
-  if (state.range) {
-    const [, from, to] = state.range;
-    rows = rows.filter((r) => r.passed && secs(r) >= from - 1e-9 && secs(r) <= to + 1e-9);
-  }
-  const { key, dir } = state.sort;
-  return [...rows].sort((a, b) => {
-    const va = a[key] === true ? 1 : a[key] === false ? 0 : a[key] ?? -Infinity;
-    const vb = b[key] === true ? 1 : b[key] === false ? 0 : b[key] ?? -Infinity;
-    return (va < vb ? -1 : va > vb ? 1 : a.seed - b.seed) * dir;
+  const response = await fetch(path, body === undefined ? {} : {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
   });
+  const value = await response.json();
+  if (!response.ok) throw new Error(value.error || response.statusText);
+  return value;
 }
 
-function renderTable() {
-  const rows = visibleRows();
-  $("range-filter").innerHTML = state.range ? `Showing ${clock(state.range[1])} – ${clock(state.range[2])} <button type="button" class="secondary" id="clear-range">Clear</button>` : "";
-  if (state.range) $("clear-range").onclick = () => { state.range = null; draw(); renderTable(); };
-  $("row-count").textContent = state.rows.length ? `${rows.length} row(s)` : "";
-  const body = $("rows");
-  if (!state.rows.length) {
-    body.innerHTML = `<tr><td colspan="7" class="empty">${state.running ? "Waiting for the first seed…" : "Run a script to see per-seed results."}</td></tr>`;
-    $("more").classList.add("hidden");
-    return;
+function setStatus(text, error = false) {
+  $("status").textContent = text;
+  $("status").className = error ? "error" : "";
+}
+
+function show(rows, done, total, wallSeconds, finished) {
+  $("bar").hidden = finished;
+  $("bar").firstElementChild.style.width = (100 * done / total) + "%";
+  const times = rows.filter((row) => row.ns !== null).map((row) => row.ns).sort((a, b) => a - b);
+  const failed = rows.filter((row) => row.ns === null);
+  const progress = finished ? (done < total ? `Stopped after ${done} of ${total} seeds` : `${total} seeds`)
+    : `Running… ${done} of ${total} seeds`;
+  const goal = rows.length ? ` · ${times.length} reached the goal` : "";
+  setStatus(`${progress}${goal} · ${wallSeconds.toFixed(1)} s`);
+  $("results").hidden = rows.length === 0;
+  const middle = times.length >> 1;
+  const median = times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2;
+  $("mean").textContent = times.length ? time(times.reduce((a, b) => a + b, 0) / times.length) : "–";
+  $("median").textContent = times.length ? time(median) : "–";
+  $("best").textContent = times.length ? time(times[0]) : "–";
+  $("worst").textContent = times.length ? time(times[times.length - 1]) : "–";
+  // Failures grouped by reason, most common first.
+  const groups = new Map();
+  for (const row of failed) {
+    if (!groups.has(row.reason)) groups.set(row.reason, []);
+    groups.get(row.reason).push(row.seed);
   }
-  body.innerHTML = rows.slice(0, state.shown).map((r) => `<tr data-seed="${r.seed}"${state.selected === r.seed ? ' class="selected"' : ""}>
-    <td class="num">${r.seed}</td>
-    <td><span class="badge${r.passed ? "" : " fail"}">${r.passed ? "Passed" : "Failed"}</span></td>
-    <td class="num">${clock(secs(r))}</td>
-    <td class="num">${r.ops != null ? Math.round(r.ops).toLocaleString() : "—"}</td>
-    <td class="num">${r.drones ?? "—"}</td>
-    <td class="num">${r.wall != null ? (r.wall * 1000).toFixed(1) + " ms" : "—"}</td>
-    <td class="reason" title="${esc(r.reason || "")}">${esc(r.reason || "")}</td></tr>`).join("");
-  $("more").classList.toggle("hidden", rows.length <= state.shown);
-  $("more").textContent = `Show more (${rows.length - state.shown} hidden)`;
+  $("failures").hidden = failed.length === 0;
+  $("failure-list").replaceChildren(...[...groups].sort((a, b) => b[1].length - a[1].length).map(([reason, seeds]) => {
+    seeds.sort((a, b) => a - b);
+    const item = document.createElement("li");
+    const list = seeds.slice(0, 12).join(", ") + (seeds.length > 12 ? ", …" : "");
+    item.append(`${reason} `);
+    const detail = document.createElement("span");
+    detail.className = "seeds";
+    detail.textContent = `(${seeds.length} ${seeds.length === 1 ? "seed" : "seeds"}: ${list})`;
+    item.append(detail);
+    return item;
+  }));
 }
 
-$("more").addEventListener("click", () => { state.shown += 1000; renderTable(); });
-document.querySelectorAll("th[data-sort]").forEach((th) => th.addEventListener("click", () => {
-  const key = th.dataset.sort;
-  state.sort = { key, dir: state.sort.key === key ? -state.sort.dir : 1 };
-  renderTable();
-}));
-document.querySelectorAll("[data-filter]").forEach((tab) => tab.addEventListener("click", () => {
-  state.filter = tab.dataset.filter; state.shown = 300;
-  document.querySelectorAll("[data-filter]").forEach((t) => t.setAttribute("aria-selected", String(t === tab)));
-  renderTable();
-}));
-
-$("rows").addEventListener("click", async (event) => {
-  const tr = event.target.closest("tr[data-seed]");
-  if (!tr || !state.run) return;
-  const seed = Number(tr.dataset.seed);
-  state.selected = seed;
-  renderTable();
-  const panel = $("detail");
-  panel.classList.remove("hidden");
-  panel.innerHTML = `<h2>Seed ${seed}</h2><p class="hint">Loading…</p>`;
+async function start() {
+  const total = parseInt(count.value, 10);
+  if (!code.value.trim()) return setStatus("Paste a script first.", true);
+  if (!(total > 0)) return setStatus("The number of seeds must be positive.", true);
+  runButton.disabled = true;
   try {
-    showDetail(await api(`/api/runs/${state.run.id}/seeds/${seed}`));
+    const started = await api("/api/runs", { code: code.value, leaderboard: board.value, count: total });
+    if (started.parse_error) {
+      $("results").hidden = true;
+      return setStatus(started.parse_error, true);
+    }
+    const current = run = { id: started.id, rows: [] };
+    runButton.disabled = false;
+    runButton.textContent = "Stop";
+    runButton.className = "stop";
+    for (;;) {
+      const state = await api(`/api/runs/${current.id}?since=${current.rows.length}`);
+      current.rows.push(...state.rows);
+      show(current.rows, state.done, state.total, state.wall_seconds, state.finished);
+      if (state.finished) break;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
   } catch (error) {
-    panel.innerHTML = `<h2>Seed ${seed}</h2><p class="hint">${esc(error.message)}</p>`;
+    setStatus(error.message, true);
+  } finally {
+    run = null;
+    runButton.textContent = "Run";
+    runButton.className = "";
+    runButton.disabled = false;
   }
-  panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
-});
-
-function showDetail(report) {
-  const e = report.error, at = e && e.location && e.location.position;
-  const items = Object.entries(report.items || {}).map(([name, v]) => `${name}: ${v.value}`).join("\n");
-  const output = (report.output || []).join("\n");
-  $("detail").innerHTML = `<h2>Seed ${report.seed}</h2>
-    <dl>
-      <dt>Status</dt><dd>${esc(String(report.status).replace(/_/g, " "))}</dd>
-      <dt>Simulated</dt><dd>${clock((report.simulated_ns || 0) / 1e9)} (${report.simulated_ns ?? 0} ns)</dd>
-      ${report.goal_type ? `<dt>Goal</dt><dd>${report.goal_met ? "met" : "not met"} (${esc(report.goal_type)})</dd>` : ""}
-      <dt>Operations</dt><dd>${report.global_operations != null ? Math.round(report.global_operations).toLocaleString() : "—"}</dd>
-      <dt>Power used</dt><dd>${report.used_power != null ? String(Number(Number(report.used_power).toPrecision(6))) : "—"}</dd>
-      <dt>Final drones</dt><dd>${report.final_drones ?? "—"}</dd>
-      <dt>Entropy</dt><dd>${esc(report.entropy || "native")}</dd>
-    </dl>
-    ${e ? `<h2 style="margin-top:14px">Error</h2><div class="message error"><strong>${esc(e.key)}</strong>${e.location ? ` in ${esc(e.location.module)}.py line ${esc(at.line)}, drone ${esc(e.drone)}` : ""}
-      ${at ? `<pre>${esc(at.source_line)}</pre>` : ""}
-      ${e.stack && e.stack.length ? `<div class="hint">Stack: ${e.stack.map((f) => esc(`${f.module}.${f.function}`)).join(" → ")}</div>` : ""}</div>` : ""}
-    <h2 style="margin-top:14px">Output</h2><pre>${esc(output) || '<span class="hint">No output.</span>'}</pre>
-    <h2 style="margin-top:14px">Final items</h2><pre>${esc(items) || '<span class="hint">None.</span>'}</pre>`;
 }
 
-$("baseline-btn").addEventListener("click", () => {
-  state.baseline = stats(state.rows);
-  $("baseline-btn").textContent = "Baseline set";
-  render();
+runButton.addEventListener("click", () => {
+  if (run) {
+    api(`/api/runs/${run.id}/stop`, {}).catch((error) => setStatus(error.message, true));
+  } else {
+    start();
+  }
 });
 
-function download(name, text, type) {
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([text], { type }));
-  link.download = name; link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-}
-$("csv-btn").addEventListener("click", () => {
-  const rows = [...state.rows].sort((a, b) => a.seed - b.seed);
-  const lines = ["seed,passed,status,simulated_seconds,simulated_ns,operations,final_drones,reason"];
-  for (const r of rows) lines.push([r.seed, r.passed, r.status, secs(r).toFixed(9), r.ns, r.ops, r.drones, `"${String(r.reason || "").replace(/"/g, '""')}"`].join(","));
-  download(`${state.run.entry}-${state.run.leaderboard || "sim"}.csv`, lines.join("\n") + "\n", "text/csv");
-});
-$("json-btn").addEventListener("click", () => {
-  const rows = [...state.rows].sort((a, b) => a.seed - b.seed);
-  download(`${state.run.entry}-${state.run.leaderboard || "sim"}.json`, JSON.stringify({ run: state.run, summary: stats(rows), rows }, null, 1), "application/json");
-});
-window.addEventListener("resize", () => draw());
-
-init().catch((error) => notice("Could not reach the simulator: " + esc(error.message), true));
-render();
+api("/api/info").then((info) => {
+  for (const name of info.leaderboards) board.add(new Option(title(name), name));
+  board.value = localStorage.getItem("board") || "hay_single";
+  if (!board.value) board.selectedIndex = 0;
+}).catch((error) => setStatus(error.message, true));
 </script>
 </body>
 </html>

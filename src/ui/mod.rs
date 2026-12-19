@@ -1,17 +1,16 @@
-//! Local web UI: `tfwr-sim ui` serves a single page on 127.0.0.1 for running
-//! scripts across many seeds and inspecting the results.
+//! Local web UI: `tfwr-sim ui` (or the program with no arguments) serves a
+//! single page on 127.0.0.1 where a script is pasted in and run on many seeds
+//! of a leaderboard.
 //!
 //! The server uses only the standard library. It accepts requests only for its
 //! own loopback host name and rejects cross-origin writes, so other web pages
 //! cannot drive it.
 use crate::cli::{self, AssetOptions, RunSettings};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    path::{Path, PathBuf},
     process::ExitCode,
     sync::{
         Arc, Mutex,
@@ -23,35 +22,34 @@ use std::{
 use tfwr_sim::{assets::Catalogue, run};
 
 const PAGE: &str = include_str!("index.html");
-const MAX_BODY: usize = 64 << 20;
-/// Full per-seed reports are kept for this many seeds per run; beyond it only
-/// failing seeds keep their full report.
-const DETAIL_LIMIT: usize = 20_000;
+const MAX_BODY: usize = 16 << 20;
+/// The pasted script's module name, as shown in error locations.
+const ENTRY: &str = "main";
+/// Each seed stops after this much simulated time, so a script that never
+/// reaches the goal cannot run forever. Every route takes well under it.
+const TIME_LIMIT_NS: i64 = 4 * 3600 * 1_000_000_000;
 
 struct Server {
     host: String,
     origin: String,
     catalogue: Arc<Catalogue>,
-    assets_dir: PathBuf,
-    leaderboards: Vec<String>,
+    /// Each leaderboard, and whether it needs the Mining DLC.
+    leaderboards: Vec<(String, bool)>,
     runs: Mutex<HashMap<u64, Arc<Job>>>,
     next_id: AtomicU64,
 }
 
 struct Job {
     total: u32,
-    workers: usize,
-    leaderboard: bool,
     began: Instant,
     rows: Mutex<Vec<Value>>,
-    details: Mutex<HashMap<i32, Value>>,
     stop: AtomicBool,
     finished: Mutex<Option<f64>>,
 }
 
 pub(crate) fn command(args: &[String]) -> Result<ExitCode, String> {
     let mut assets = AssetOptions::default();
-    let mut port = 7341_u16;
+    let mut port = None;
     let mut open = true;
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
@@ -61,9 +59,11 @@ pub(crate) fn command(args: &[String]) -> Result<ExitCode, String> {
         match flag.as_str() {
             "--port" => {
                 let value = cli::argument(flag, &mut iter)?;
-                port = value
-                    .parse()
-                    .map_err(|_| format!("invalid value for --port: {value}"))?;
+                port = Some(
+                    value
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid value for --port: {value}"))?,
+                );
             }
             "--no-open" => open = false,
             _ => return Err(format!("unknown option {flag}. See --help.")),
@@ -71,22 +71,31 @@ pub(crate) fn command(args: &[String]) -> Result<ExitCode, String> {
     }
     let bundle = assets.open()?;
     let catalogue = run::load_bundle(&bundle.data, &bundle.binding)?;
-    let leaderboards = cli::catalogue_names(&bundle, "leaderboards")?;
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .map_err(|error| format!("cannot listen on 127.0.0.1:{port}: {error}"))?;
+    let leaderboards = cli::catalogue_records(&bundle, "leaderboards")?
+        .into_iter()
+        .map(|(name, fields)| (name, fields["dlc"] == 1))
+        .collect();
+    // Without --port, a second copy that finds the usual port taken uses any
+    // free one.
+    let listener = match port {
+        Some(port) => TcpListener::bind(("127.0.0.1", port))
+            .map_err(|error| format!("cannot listen on 127.0.0.1:{port}: {error}"))?,
+        None => TcpListener::bind(("127.0.0.1", 7341))
+            .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
+            .map_err(|error| format!("cannot listen on 127.0.0.1: {error}"))?,
+    };
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let url = format!("http://127.0.0.1:{port}/");
     let server = Arc::new(Server {
         host: format!("127.0.0.1:{port}"),
         origin: format!("http://127.0.0.1:{port}"),
         catalogue,
-        assets_dir: bundle.data.parent().map(Path::to_owned).unwrap_or_default(),
         leaderboards,
         runs: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
     });
-    println!("TFWR Simulator UI running at {url}");
-    println!("Press Ctrl+C to stop.");
+    println!("TFWR Simulator is open at {url}");
+    println!("Close this window to stop it.");
     if open {
         open_browser(&url);
     }
@@ -210,10 +219,8 @@ impl Server {
                 };
             }
             ("GET", ["api", "info"]) => Ok(self.info()),
-            ("GET", ["api", "folder"]) => folder(request.query.get("path")),
             ("POST", ["api", "runs"]) => self.start(&request.body),
             ("GET", ["api", "runs", id]) => self.poll(id, request.query.get("since")),
-            ("GET", ["api", "runs", id, "seeds", seed]) => self.detail(id, seed),
             ("POST", ["api", "runs", id, "stop"]) => self.job(id).map(|job| {
                 job.stop.store(true, Ordering::Relaxed);
                 json!({"stopping": true})
@@ -228,22 +235,9 @@ impl Server {
     }
 
     fn info(&self) -> Value {
-        let saves = save_folders()
-            .into_iter()
-            .map(|path| {
-                json!({
-                    "name": path.file_name().map(|name| name.to_string_lossy().into_owned()),
-                    "path": path.display().to_string(),
-                })
-            })
-            .collect::<Vec<_>>();
         json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "assets_dir": self.assets_dir.display().to_string(),
-            "asset_sha256": self.catalogue.binding.asset_sha256,
-            "leaderboards": self.leaderboards,
-            "saves": saves,
-            "cpus": thread::available_parallelism().map_or(1, |count| count.get()),
+            "leaderboards": self.leaderboards.iter().map(|(name, _)| name).collect::<Vec<_>>(),
         })
     }
 
@@ -257,66 +251,43 @@ impl Server {
             .ok_or_else(|| "unknown run".into())
     }
 
+    /// Starts running the posted script on seeds 1 to `count` of a
+    /// leaderboard, on every logical CPU.
     fn start(&self, body: &[u8]) -> Result<Value, String> {
         let options: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-        let (entry, sources) = sources(&options["source"])?;
-        let leaderboard = options["leaderboard"]
-            .as_str()
-            .filter(|name| !name.is_empty());
-        let simulation = match &options["simulation"] {
-            Value::Null => None,
-            Value::String(text) if text.trim().is_empty() => None,
-            Value::String(text) => Some(
-                serde_json::from_str::<Value>(text)
-                    .map_err(|error| format!("simulation settings: {error}"))?,
-            ),
-            other => Some(other.clone()),
-        };
-        let seed = integer(&options["seed"], 1)?;
-        let count = integer(&options["count"], 1)?;
-        if seed < 0 || seed > i64::from(i32::MAX) {
-            return Err("seed must be a nonnegative int32".into());
-        }
-        let count = u32::try_from(count)
+        let code = options["code"].as_str().ok_or("missing script")?;
+        let (leaderboard, mining) = self
+            .leaderboards
+            .iter()
+            .find(|(name, _)| options["leaderboard"] == name.as_str())
+            .ok_or("choose a leaderboard")?;
+        let count = u32::try_from(integer(&options["count"], 1)?)
             .ok()
-            .filter(|count| *count > 0 && u64::from(*count) + seed as u64 <= 1 << 31)
-            .ok_or("count must be positive and keep seeds within int32")?;
-        let maximum = match options["max_seconds"].as_f64() {
-            Some(seconds) if seconds > 0.0 => Some((seconds * 1e9).min(i64::MAX as f64) as i64),
-            _ => None,
-        };
+            .filter(|count| (1..1 << 31).contains(count))
+            .ok_or("the number of seeds must be positive")?;
         let request = cli::build_request(
             &RunSettings {
-                leaderboard,
-                simulation: simulation.as_ref(),
-                seed: seed as i32,
-                mining: options["mining"] == true,
-                maximum,
+                leaderboard: Some(leaderboard.as_str()),
+                simulation: None,
+                seed: 1,
+                mining: *mining,
+                maximum: Some(TIME_LIMIT_NS),
             },
-            &entry,
-            sources,
+            ENTRY,
+            vec![(ENTRY.to_owned(), code.to_owned())],
         )?;
         let request = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
         let prepared = match run::Prepared::prepare(Arc::clone(&self.catalogue), &request)? {
             run::Preparation::Ready(prepared) => prepared,
             run::Preparation::ParseError(report) => {
-                return Ok(json!({"parse_error": report["error"]}));
+                return Ok(json!({"parse_error": describe(&report)}));
             }
         };
-        let jobs = integer(&options["jobs"], 0)?.max(0) as usize;
-        let workers = run::worker_count(if jobs == 0 { usize::MAX } else { jobs }, count);
-        let entropy = if options["repeatable"] == true {
-            run::EntropyMode::Repeatable
-        } else {
-            run::EntropyMode::Native
-        };
+        let workers = run::worker_count(usize::MAX, count);
         let job = Arc::new(Job {
             total: count,
-            workers,
-            leaderboard: leaderboard.is_some(),
             began: Instant::now(),
             rows: Mutex::new(Vec::with_capacity(count as usize)),
-            details: Mutex::new(HashMap::new()),
             stop: AtomicBool::new(false),
             finished: Mutex::new(None),
         });
@@ -338,43 +309,23 @@ impl Server {
         let worker_job = Arc::clone(&job);
         thread::spawn(move || {
             let job = worker_job;
-            let first = prepared.seed();
             run::run_seeds(
                 &prepared,
-                first,
+                prepared.seed(),
                 count,
                 workers,
-                entropy,
+                run::EntropyMode::Native,
                 &job.stop,
                 |seed, row| {
-                    let mut row = row.unwrap_or_else(|error| {
-                    json!({"seed": seed, "status": "engine_error", "error": {"key": error}})
-                });
-                    let compact = compact(&row, job.leaderboard);
-                    let keep = compact["passed"] != true || (seed - first) < DETAIL_LIMIT as i32;
-                    if keep {
-                        if let Some(row) = row.as_object_mut() {
-                            row.remove("output_utf16_units");
-                            if let Some(Value::Object(items)) = row.get_mut("items") {
-                                items.retain(|_, item| item["value"].as_f64() != Some(0.0));
-                            }
-                        }
-                        job.details.lock().unwrap().insert(seed, row);
-                    }
-                    job.rows.lock().unwrap().push(compact);
+                    let row = row.unwrap_or_else(|error| {
+                        json!({"seed": seed, "status": "engine_error", "error": {"key": error}})
+                    });
+                    job.rows.lock().unwrap().push(compact(&row));
                 },
             );
             *job.finished.lock().unwrap() = Some(job.began.elapsed().as_secs_f64());
         });
-        Ok(json!({
-            "id": id,
-            "entry": entry,
-            "first_seed": seed,
-            "count": count,
-            "workers": workers,
-            "leaderboard": leaderboard,
-            "entropy": entropy.name(),
-        }))
+        Ok(json!({"id": id, "count": count}))
     }
 
     fn poll(&self, id: &str, since: Option<&String>) -> Result<Value, String> {
@@ -386,45 +337,60 @@ impl Server {
         let rows = job.rows.lock().unwrap();
         let fresh = rows.get(since.min(rows.len())..).unwrap_or_default();
         Ok(json!({
-            "state": match finished {
-                None if job.stop.load(Ordering::Relaxed) => "stopping",
-                None => "running",
-                Some(_) if (rows.len() as u32) < job.total => "stopped",
-                Some(_) => "done",
-            },
+            "finished": finished.is_some(),
             "done": rows.len(),
             "total": job.total,
-            "workers": job.workers,
             "wall_seconds": finished.unwrap_or_else(|| job.began.elapsed().as_secs_f64()),
             "rows": fresh,
         }))
     }
-
-    fn detail(&self, id: &str, seed: &str) -> Result<Value, String> {
-        let job = self.job(id)?;
-        let seed: i32 = seed.parse().map_err(|_| "invalid seed")?;
-        job.details
-            .lock()
-            .unwrap()
-            .get(&seed)
-            .cloned()
-            .ok_or_else(|| "no stored report for this seed".into())
-    }
 }
 
-fn compact(row: &Value, leaderboard: bool) -> Value {
-    let passed = run::passed(row, leaderboard);
+/// One seed's result as the page needs it: its simulated time when it met the
+/// goal, otherwise why it failed.
+fn compact(row: &Value) -> Value {
+    let passed = run::passed(row, true);
     json!({
         "seed": row["seed"],
-        "passed": passed,
-        "status": row["status"],
-        "ns": row["simulated_ns"],
-        "ops": row["global_operations"],
-        "drones": row["final_drones"],
-        "goal": row["goal_met"],
-        "reason": if passed { Value::Null } else { Value::from(cli::failure_reason(row)) },
-        "wall": row["timing"]["execution_wall_seconds"],
+        "ns": if passed { row["simulated_ns"].clone() } else { Value::Null },
+        "reason": if passed { Value::Null } else { Value::from(describe(row)) },
     })
+}
+
+/// Why a seed failed or the script did not parse, in words: an error key such
+/// as `error_division_by_zero` becomes "Division by zero on line 3".
+fn describe(row: &Value) -> String {
+    let error = &row["error"];
+    let Some(key) = error["key"].as_str() else {
+        if row["status"] == "simulation_limit" {
+            return format!(
+                "Did not reach the goal within {} hours",
+                TIME_LIMIT_NS / 3_600_000_000_000
+            );
+        }
+        let reason = cli::failure_reason(row);
+        let mut letters = reason.chars();
+        return letters.next().map_or(reason.clone(), |first| {
+            first.to_uppercase().chain(letters).collect()
+        });
+    };
+    let words = key.strip_prefix("error_").unwrap_or(key).replace('_', " ");
+    let mut letters = words.chars();
+    let text: String = letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default();
+    let location = &error["location"];
+    let line = location["position"]["line"]
+        .as_u64()
+        .or_else(|| location["line"].as_u64());
+    match (location["module"].as_str(), line) {
+        (Some(module), Some(line)) if module != ENTRY => {
+            format!("{text} ({module}.py, line {line})")
+        }
+        (_, Some(line)) => format!("{text} on line {line}"),
+        _ => text,
+    }
 }
 
 fn integer(value: &Value, default: i64) -> Result<i64, String> {
@@ -439,97 +405,6 @@ fn integer(value: &Value, default: i64) -> Result<i64, String> {
             .as_i64()
             .ok_or_else(|| format!("expected an integer, got {other}")),
     }
-}
-
-/// Reads the scripts to run: either a folder on disk (re-read on every run, so
-/// edits are picked up) or files uploaded from the page.
-fn sources(source: &Value) -> Result<(String, Vec<(String, String)>), String> {
-    let entry = source["entry"]
-        .as_str()
-        .filter(|entry| !entry.is_empty())
-        .ok_or("choose an entry script")?;
-    let entry = entry.strip_suffix(".py").unwrap_or(entry).to_owned();
-    match source["kind"].as_str() {
-        Some("folder") => {
-            let folder = source["path"].as_str().ok_or("choose a folder")?;
-            let path = Path::new(folder).join(format!("{entry}.py"));
-            let sources = cli::read_sources(&path, &[], true)?;
-            Ok((entry, sources))
-        }
-        Some("files") => {
-            let files: &Map<String, Value> =
-                source["files"].as_object().ok_or("no files uploaded")?;
-            let mut sources = Vec::new();
-            for (name, text) in files {
-                let name = name.strip_suffix(".py").unwrap_or(name);
-                cli::module_name(Path::new(&format!("{name}.py")))
-                    .map_err(|_| format!("{name}.py is not a valid module name"))?;
-                let text = text.as_str().ok_or("file contents must be text")?;
-                // Like the game, the entry module goes last in the workspace.
-                if name != entry {
-                    sources.push((name.to_owned(), text.to_owned()));
-                }
-            }
-            let text = files
-                .get(&entry)
-                .or_else(|| files.get(&format!("{entry}.py")))
-                .and_then(Value::as_str)
-                .ok_or("the entry script is not among the uploaded files")?;
-            sources.sort();
-            sources.push((entry.clone(), text.to_owned()));
-            Ok((entry, sources))
-        }
-        _ => Err("unknown script source".into()),
-    }
-}
-
-fn folder(path: Option<&String>) -> Result<Value, String> {
-    let path = PathBuf::from(path.ok_or("missing path")?);
-    let mut scripts: Vec<String> = fs::read_dir(&path)
-        .map_err(|error| format!("{}: {error}", path.display()))?
-        .filter_map(Result::ok)
-        .map(|item| item.path())
-        .filter(|item| item.is_file() && cli::module_name(item).is_ok())
-        .filter_map(|item| Some(item.file_stem()?.to_string_lossy().into_owned()))
-        .filter(|name| name != "__builtins__")
-        .collect();
-    scripts.sort();
-    Ok(json!({"path": path.display().to_string(), "scripts": scripts}))
-}
-
-/// The game's save folders, each holding one workspace of scripts.
-fn save_folders() -> Vec<PathBuf> {
-    let mut roots = vec![];
-    if let Some(explicit) = std::env::var_os("TFWR_SAVES") {
-        roots.push(PathBuf::from(explicit));
-    }
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        roots.push(
-            [
-                "AppData",
-                "LocalLow",
-                "TheFarmerWasReplaced",
-                "TheFarmerWasReplaced",
-                "Saves",
-            ]
-            .iter()
-            .fold(PathBuf::from(profile), |path, part| path.join(part)),
-        );
-    }
-    let mut folders = vec![];
-    for root in roots {
-        let Ok(entries) = fs::read_dir(&root) else {
-            continue;
-        };
-        let mut found: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect();
-        found.sort();
-        folders.extend(found);
-    }
-    folders
 }
 
 fn read_request(reader: &mut BufReader<TcpStream>) -> Result<Request, String> {

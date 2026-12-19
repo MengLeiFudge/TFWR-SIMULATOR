@@ -18,13 +18,16 @@ cargo install --git https://github.com/ProtonDev-sys/TFWR-SIMULATOR --locked
 
 ## Use
 
+Double-click `tfwr-sim` to open it in your browser. Paste a script, pick a leaderboard and the number of seeds, and press Run to see the mean, median, best and worst times. Closing the console window stops it.
+
+From a terminal:
+
 ```sh
 tfwr-sim path/to/Saves/Save0/hay_single.py --leaderboard hay_single --count 500
-tfwr-sim ui
 tfwr-sim --help
 ```
 
-The first command runs your script on seeds 1 to 500 and summarises the times. `tfwr-sim ui` does the same in a local web page.
+This runs the script on seeds 1 to 500 and summarises the times. Scripts that import other files run from the terminal, which reads the whole folder.
 
 The first run reads the game data from your own Steam copy. If it isn't found, add `--game-root "path/to/The Farmer Was Replaced"`.
 
