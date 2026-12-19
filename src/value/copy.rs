@@ -220,6 +220,7 @@ impl Heap {
                 // reads a dict or set during a copy (neither can be a key or
                 // part of one), so it is built aside and installed at the end.
                 let mut table = Table::new(set, 0);
+                table.entries = Vec::with_capacity(live);
                 table.buckets = vec![None; Table::grown_capacity(live)];
                 let mut result = Ok(());
                 for position in 0..slots {
