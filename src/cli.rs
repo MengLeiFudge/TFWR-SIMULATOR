@@ -8,12 +8,12 @@ use std::{
     process::ExitCode,
     slice::Iter,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Instant,
 };
-use tfwr_sim::run;
+use tfwr_sim::{assets::Catalogue, run};
 
 const HELP: &str = "\
 Simulate scripts from The Farmer Was Replaced without the game.
@@ -243,12 +243,23 @@ impl Options {
     }
 
     fn execute(self) -> Result<ExitCode, String> {
-        let request = serde_json::to_vec(&self.request()?).map_err(|error| error.to_string())?;
-        let bundle = self.assets.open()?;
+        run::prefetch_engine_hash();
+        // The game data loads while the scripts are read. A request error
+        // still comes first.
+        let (request, catalogue) = std::thread::scope(|scope| {
+            let catalogue = scope.spawn(|| {
+                let bundle = self.assets.open()?;
+                run::load_bundle(&bundle.data, &bundle.binding)
+            });
+            let request = self.request();
+            (request, catalogue.join().unwrap())
+        });
+        let request = request?;
+        let catalogue = catalogue?;
         if let Some(count) = self.count {
-            return self.execute_batch(&bundle, &request, count);
+            return self.execute_batch(catalogue, &request, count);
         }
-        let report = run::execute_bytes(&bundle.data, &bundle.binding, &request, self.entropy())?;
+        let report = run::execute_request(catalogue, &request, self.entropy())?;
         let completed = report["status"] == "finished"
             && (self.leaderboard.is_none() || report["goal_met"] == true);
         let code = if completed {
@@ -265,13 +276,12 @@ impl Options {
 
     fn execute_batch(
         &self,
-        bundle: &Bundle,
-        request: &[u8],
+        catalogue: Arc<Catalogue>,
+        request: &Value,
         count: u32,
     ) -> Result<ExitCode, String> {
         let began = Instant::now();
-        let catalogue = run::load_bundle(&bundle.data, &bundle.binding)?;
-        let prepared = match run::Prepared::prepare(catalogue, request)? {
+        let prepared = match run::Prepared::prepare_value(catalogue, request)? {
             run::Preparation::Ready(prepared) => prepared,
             run::Preparation::ParseError(report) => {
                 if self.json {
@@ -516,14 +526,11 @@ pub(crate) fn build_request(
     entry: &str,
     sources: Vec<(String, String)>,
 ) -> Result<Value, String> {
+    let hashes = run::map_parallel(&sources, |(_, text)| digest(text.as_bytes()));
     let modules: Map<String, Value> = sources
         .iter()
-        .map(|(name, text)| {
-            (
-                name.clone(),
-                json!({"output_sha256": digest(text.as_bytes())}),
-            )
-        })
+        .zip(hashes)
+        .map(|((name, _), hash)| (name.clone(), json!({"output_sha256": hash})))
         .collect();
     let mut request = json!({
         "schema": "tfwr-rust-run-v1",
@@ -622,41 +629,87 @@ pub(crate) fn read_sources(
         for item in
             fs::read_dir(&parent).map_err(|error| format!("{}: {error}", parent.display()))?
         {
-            let path = item.map_err(|error| error.to_string())?.path();
-            if path != entry && module_name(&path).is_ok() && path.is_file() {
-                paths.push(path);
+            let item = item.map_err(|error| error.to_string())?;
+            let path = item.path();
+            if path != entry && module_name(&path).is_ok() {
+                // The listing's own file type, unless a link must be followed.
+                let file = match item.file_type() {
+                    Ok(kind) if !kind.is_symlink() => kind.is_file(),
+                    _ => path.is_file(),
+                };
+                if file {
+                    paths.push((path, false));
+                }
             }
         }
         paths.sort();
     }
-    paths.extend(extras.iter().cloned());
-    paths.push(entry.clone());
-    let mut sources = Vec::new();
-    let mut registered = BTreeMap::new();
-    for path in paths {
-        let name = if path == entry {
-            script_name(&path)?
-        } else {
-            module_name(&path)?
-        }
-        .to_owned();
-        let canonical = path
-            .canonicalize()
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        if let Some(prior) = registered.get(&name) {
-            if prior == &canonical {
-                continue;
+    paths.extend(extras.iter().map(|path| (path.clone(), true)));
+    paths.push((entry.clone(), true));
+    // Choose the modules in order, stopping at the first error; then read
+    // them together. A read error comes before any later error, as it would
+    // when each module is read in turn.
+    let mut chosen: Vec<(String, PathBuf)> = Vec::new();
+    let mut failure = None;
+    // Each module's path, and its canonical form once known. A sibling of
+    // the (canonical) entry directory is canonicalized only on a name clash.
+    let mut registered: BTreeMap<String, (PathBuf, Option<PathBuf>)> = BTreeMap::new();
+    let canonical = |path: &Path| {
+        path.canonicalize()
+            .map_err(|error| format!("{}: {error}", path.display()))
+    };
+    for (path, explicit) in paths {
+        let step = (|| {
+            let name = if path == entry {
+                script_name(&path)?
+            } else {
+                module_name(&path)?
             }
-            return Err(format!(
-                "duplicate module {name}. Use --no-siblings to choose modules explicitly."
-            ));
+            .to_owned();
+            let resolved = if explicit {
+                Some(canonical(&path)?)
+            } else {
+                None
+            };
+            if let Some((prior_path, prior)) = registered.get_mut(&name) {
+                let prior = match prior {
+                    Some(prior) => prior.clone(),
+                    None => prior.insert(canonical(prior_path)?).clone(),
+                };
+                let resolved = match resolved {
+                    Some(resolved) => resolved,
+                    None => canonical(&path)?,
+                };
+                if prior == resolved {
+                    return Ok(None);
+                }
+                return Err(format!(
+                    "duplicate module {name}. Use --no-siblings to choose modules explicitly."
+                ));
+            }
+            registered.insert(name.clone(), (path.clone(), resolved));
+            Ok(Some(name))
+        })();
+        match step {
+            Ok(Some(name)) => chosen.push((name, path)),
+            Ok(None) => {}
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
         }
-        let source =
-            fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        registered.insert(name.clone(), canonical);
-        sources.push((name, source));
     }
-    Ok(sources)
+    let texts = run::map_parallel(&chosen, |(_, path)| {
+        fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
+    });
+    let mut sources = Vec::with_capacity(chosen.len());
+    for ((name, _), text) in chosen.into_iter().zip(texts) {
+        sources.push((name, text?));
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(sources),
+    }
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {

@@ -6,14 +6,19 @@
 use crate::{
     assets::{Catalogue, SourceBinding},
     board::{Goal, RESET_UNLOCKS, RunConfig},
+    fxhash::FxHashSet,
     host::{OriginalCollation, OriginalFormat, Services},
     numeric::Duration,
     parse,
     runtime::{Execution, Progress},
     stock::Stock,
     streams::{Entropy, StreamFactory},
+    value::Sharing,
     vm::{CodeCache, Vm},
 };
+
+/// Distinct sites a batch may ban before it leaves sharing off.
+const MAX_SHARING_VIOLATIONS: u32 = 8;
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -32,6 +37,61 @@ fn digest(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// The SHA-256 of a request's JSON text, as `serde_json::to_vec` writes it,
+/// without building the text.
+pub fn request_digest(request: &Json) -> Result<String, String> {
+    struct Hasher(Sha256);
+    impl std::io::Write for Hasher {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = std::io::BufWriter::with_capacity(1 << 16, Hasher(Sha256::new()));
+    serde_json::to_writer(&mut writer, request).map_err(|error| error.to_string())?;
+    let hasher = writer.into_inner().map_err(|error| error.to_string())?;
+    Ok(hasher
+        .0
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// Applies `map` to each item on up to eight threads, keeping their order.
+/// Small inputs stay on the calling thread.
+pub fn map_parallel<T: Sync, R: Send>(items: &[T], map: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(8)
+        .min(items.len() / 8);
+    if threads <= 1 {
+        return items.iter().map(map).collect();
+    }
+    let map = &map;
+    thread::scope(|scope| {
+        let workers: Vec<_> = items
+            .chunks(items.len().div_ceil(threads))
+            .map(|part| scope.spawn(move || part.iter().map(map).collect::<Vec<_>>()))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    })
+}
+
+/// Starts hashing the engine binary on another thread, so a report that
+/// needs the hash later does not wait for it.
+pub fn prefetch_engine_hash() {
+    thread::spawn(|| {
+        let _ = engine_sha256();
+    });
 }
 
 fn engine_sha256() -> Result<String, String> {
@@ -109,13 +169,6 @@ pub enum EntropyMode {
 }
 
 impl EntropyMode {
-    fn entropy(self, seed: i32) -> Entropy {
-        match self {
-            Self::Native => Entropy::native(),
-            Self::Repeatable => Entropy::seeded(seed),
-        }
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Self::Native => "native",
@@ -158,7 +211,26 @@ pub fn execute_bytes(
 ) -> Result<Json, String> {
     let began = Instant::now();
     let catalogue = load_bundle(assets, binding)?;
-    let prepared = match Prepared::prepare(catalogue, request)? {
+    run_once(Prepared::prepare(catalogue, request)?, entropy, began)
+}
+
+/// `execute_bytes` for a request built in this process, with its catalogue
+/// already loaded.
+pub fn execute_request(
+    catalogue: Arc<Catalogue>,
+    request: &Json,
+    entropy: EntropyMode,
+) -> Result<Json, String> {
+    let began = Instant::now();
+    run_once(Prepared::prepare_value(catalogue, request)?, entropy, began)
+}
+
+fn run_once(
+    preparation: Preparation,
+    entropy: EntropyMode,
+    began: Instant,
+) -> Result<Json, String> {
+    let prepared = match preparation {
         Preparation::Ready(prepared) => prepared,
         Preparation::ParseError(report) => return Ok(report),
     };
@@ -371,12 +443,36 @@ pub struct Prepared {
     hashes: BTreeMap<String, String>,
     compiler: Json,
     request_sha256: String,
+    /// Allocation sites that a run wrote after sharing their objects, learnt
+    /// by every worker's seeds together, and how many runs were repeated.
+    sharing: Mutex<(FxHashSet<u32>, u32)>,
 }
 
 impl Prepared {
     pub fn prepare(catalogue: Arc<Catalogue>, request_bytes: &[u8]) -> Result<Preparation, String> {
         let request: Json =
             serde_json::from_slice(request_bytes).map_err(|error| error.to_string())?;
+        thread::scope(|scope| {
+            let hash = scope.spawn(|| digest(request_bytes));
+            Self::prepare_with(catalogue, &request, || Ok(hash.join().unwrap()))
+        })
+    }
+
+    /// `prepare` for a request value. Its hash is the hash of the text
+    /// `serde_json::to_vec` writes for it, which parses back to the same
+    /// value (numbers keep their text and maps their order).
+    pub fn prepare_value(catalogue: Arc<Catalogue>, request: &Json) -> Result<Preparation, String> {
+        thread::scope(|scope| {
+            let hash = scope.spawn(|| request_digest(request));
+            Self::prepare_with(catalogue, request, || hash.join().unwrap())
+        })
+    }
+
+    fn prepare_with(
+        catalogue: Arc<Catalogue>,
+        request: &Json,
+        request_sha256: impl FnOnce() -> Result<String, String>,
+    ) -> Result<Preparation, String> {
         if request["schema"] != "tfwr-rust-run-v1"
             || request["mode"] != "normal"
             || request["rng_policies"] != false
@@ -397,10 +493,14 @@ impl Prepared {
         }
         let mut sources = BTreeMap::new();
         let mut hashes = BTreeMap::new();
-        for (name, source) in request["sources"]
+        let modules: Vec<_> = request["sources"]
             .as_object()
             .ok_or("sources must map module names to emitted text")?
-        {
+            .iter()
+            .collect();
+        // Each module is checked and converted on its own; the first failure
+        // in module order is the one reported.
+        let checked = map_parallel(&modules, |&(name, source)| {
             let source = source.as_str().ok_or("module source must be text")?;
             let hash = digest(source.as_bytes());
             if compiler["modules"][name]["output_sha256"].as_str() != Some(&hash) {
@@ -408,8 +508,12 @@ impl Prepared {
                     "emitted source hash differs from compiler manifest: {name}"
                 ));
             }
+            Ok((hash, source.encode_utf16().collect::<Vec<_>>()))
+        });
+        for (&(name, _), result) in modules.iter().zip(checked) {
+            let (hash, units) = result?;
             hashes.insert(name.clone(), hash);
-            sources.insert(name.clone(), source.encode_utf16().collect::<Vec<_>>());
+            sources.insert(name.clone(), units);
         }
         if sources.len()
             != compiler["modules"]
@@ -419,7 +523,7 @@ impl Prepared {
         {
             return Err("compiler module set differs from supplied sources".into());
         }
-        let request_sha256 = digest(request_bytes);
+        let request_sha256 = request_sha256()?;
         let sources = Arc::new(sources);
         let source = sources.get(entry).ok_or("entry module not supplied")?;
         let environment = Arc::new(catalogue.parser_environment());
@@ -543,6 +647,7 @@ impl Prepared {
             hashes,
             compiler: compiler.clone(),
             request_sha256,
+            sharing: Mutex::default(),
         })))
     }
 
@@ -588,6 +693,9 @@ impl Prepared {
         Ok(())
     }
 
+    /// Runs a seed with optimistic sharing (see `value::Sharing`). A run that
+    /// writes to a shared object is discarded and the seed runs again, with
+    /// the same entropy, without sharing; its result is then the only one.
     fn run_seed_since(
         &self,
         seed: i32,
@@ -595,7 +703,57 @@ impl Prepared {
         started: Instant,
         cache: &mut CodeCache,
     ) -> Result<Json, String> {
-        let mut factory = StreamFactory::new(entropy.entropy(seed));
+        let key = match entropy {
+            EntropyMode::Native => Some(Entropy::native_key().map_err(|error| error.to_string())?),
+            EntropyMode::Repeatable => None,
+        };
+        let source = || match key {
+            Some(key) => Entropy::native_keyed(key),
+            None => Entropy::seeded(seed),
+        };
+        // A violated run stops at the write; the seed runs again with the
+        // site banned. Each attempt bans a new site, so after enough distinct
+        // sites, sharing is not worth retrying for this script.
+        loop {
+            let banned = {
+                let sharing = self.sharing.lock().unwrap();
+                (sharing.1 < MAX_SHARING_VIOLATIONS).then(|| sharing.0.clone())
+            };
+            let Some(banned) = banned else {
+                break;
+            };
+            let (row, sharing) = self.run_seed_with(
+                seed,
+                entropy,
+                source(),
+                Some(Sharing::new(banned)),
+                started,
+                cache,
+            )?;
+            let Some(site) = sharing.and_then(|sharing| sharing.violation) else {
+                return Ok(row);
+            };
+            let mut sharing = self.sharing.lock().unwrap();
+            // Workers that find the same site together count it once.
+            if sharing.0.insert(site) {
+                sharing.1 += 1;
+            }
+        }
+        Ok(self
+            .run_seed_with(seed, entropy, source(), None, started, cache)?
+            .0)
+    }
+
+    fn run_seed_with(
+        &self,
+        seed: i32,
+        entropy: EntropyMode,
+        source: Entropy,
+        sharing: Option<Sharing>,
+        started: Instant,
+        cache: &mut CodeCache,
+    ) -> Result<(Json, Option<Sharing>), String> {
+        let mut factory = StreamFactory::new(source);
         let mut world = self
             .config
             .create_world_for_seed(
@@ -614,6 +772,9 @@ impl Prepared {
         vm.adopt_cache(std::mem::take(cache));
         vm.use_prepared_workspace(Arc::clone(&self.workspace));
         vm.insert_shared_program(&self.entry, Arc::clone(&self.program));
+        if let Some(sharing) = sharing {
+            vm.heap.enable_sharing(sharing);
+        }
         let mut execution = Execution::new(world, vm, &self.entry)?;
         let mut host = Services::new(
             Arc::clone(&self.catalogue),
@@ -634,11 +795,21 @@ impl Prepared {
         let progress = loop {
             let progress = execution.advance(self.maximum, &mut host)?;
             events = events.wrapping_add(1);
-            if !matches!(progress, Progress::Timer | Progress::Execution) {
+            if !matches!(progress, Progress::Timer | Progress::Execution)
+                || execution.vm.heap.sharing_violated()
+            {
                 break progress;
             }
         };
         let execution_wall = initialized.elapsed().as_secs_f64();
+        let sharing = execution.vm.heap.take_sharing();
+        if sharing
+            .as_ref()
+            .is_some_and(|sharing| sharing.violation.is_some())
+        {
+            *cache = execution.vm.take_cache();
+            return Ok((Json::Null, sharing));
+        }
         let status = match progress {
             Progress::Finished => "finished",
             Progress::Goal => "simulation_limit",
@@ -693,7 +864,7 @@ impl Prepared {
             "final_drones": execution.world.drones.iter().flatten().count(),
         });
         *cache = execution.vm.take_cache();
-        Ok(row)
+        Ok((row, sharing))
     }
 }
 

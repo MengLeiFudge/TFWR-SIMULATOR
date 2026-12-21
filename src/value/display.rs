@@ -232,7 +232,7 @@ impl Heap {
                     return Ok(text);
                 }
                 Object::Bag { name, .. } => name.clone(),
-                Object::Function(function) => function.name.clone(),
+                Object::Function(function) => function.name.to_string(),
                 Object::Module(module) => format!("<Module {}>", module.name),
                 Object::Drone(drone) => format!("<drone {}>", drone.generation),
                 Object::Sequence(_) => "InternalPySequence".into(),

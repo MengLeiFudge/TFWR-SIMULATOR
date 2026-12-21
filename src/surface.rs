@@ -302,7 +302,8 @@ struct CachedIds {
 #[derive(Clone, Debug, Default)]
 struct MazeScratch {
     walls: Vec<Option<[bool; 4]>>,
-    stack: Vec<usize>,
+    /// Cell index and position of each cell on the path.
+    stack: Vec<(usize, Position)>,
     dead_ends: Vec<usize>,
 }
 
@@ -1925,6 +1926,13 @@ impl World {
         self.at_mut(position).entity = Some(id);
         id
     }
+    /// An entity `allocate_entity` just returned: it is live in its slot.
+    #[inline]
+    fn allocated_mut(&mut self, id: EntityId) -> &mut Entity {
+        let slot = &mut self.entities[id.slot];
+        debug_assert_eq!(slot.generation, id.generation);
+        slot.value.as_mut().unwrap()
+    }
     pub fn set_entity(&mut self, position: Position, name: &str) -> Result<EntityId> {
         let def_id = self.definition_id(name)?;
         self.set_entity_by_id(position, def_id)
@@ -2025,28 +2033,27 @@ impl World {
         } else {
             Direction::South
         };
-        self.entity_mut(id).unwrap().orientation = orientation;
+        self.allocated_mut(id).orientation = orientation;
         if growable {
             let maximum = i32::try_from(goo_mesh_count)
                 .map_err(stream_error)?
                 .wrapping_sub(1);
             let goo = self.random.various.below(maximum).map_err(stream_error)?;
-            self.entity_mut(id)
-                .unwrap()
-                .growth
-                .as_mut()
-                .unwrap()
-                .goo_index = goo;
+            self.allocated_mut(id).growth.as_mut().unwrap().goo_index = goo;
             if can_have_companion {
                 self.choose_companion(id)?;
             }
             let sample = self.random.various.next_double().map_err(stream_error)?;
             let factor = self.factor(id)?;
-            let mut growth = self.entity_mut(id).unwrap().growth.take().unwrap();
-            let immediate =
-                growth.restart(sample, dev, mean, factor, &mut self.clock, Event::Grow(id));
-            let entity = self.entity_mut(id).unwrap();
-            entity.growth = Some(growth);
+            let entity = self.entities[id.slot].value.as_mut().unwrap();
+            let immediate = entity.growth.as_mut().unwrap().restart(
+                sample,
+                dev,
+                mean,
+                factor,
+                &mut self.clock,
+                Event::Grow(id),
+            );
             if !immediate {
                 entity.pending_timers += 1;
             }
@@ -2912,11 +2919,13 @@ impl World {
         let start = self.random.maze.below(size * size).map_err(stream_error)? as usize;
         scratch.walls[start] = Some([true; 4]);
         scratch.stack.clear();
-        scratch.stack.push(start);
+        scratch.stack.push((
+            start,
+            Position::new(start as i32 % size, start as i32 / size),
+        ));
         scratch.dead_ends.clear();
         let mut previous_dead = false;
-        while let Some(&current) = scratch.stack.last() {
-            let p = Position::new(current as i32 % size, current as i32 / size);
+        while let Some(&(current, p)) = scratch.stack.last() {
             let mut draws = [0; 4];
             for draw in &mut draws {
                 *draw = self.random.maze.next_i32().map_err(stream_error)?;
@@ -2926,7 +2935,7 @@ impl World {
                 if neighbor.x >= 0 && neighbor.y >= 0 && neighbor.x < size && neighbor.y < size {
                     let index = (neighbor.x + size * neighbor.y) as usize;
                     if scratch.walls[index].is_none() {
-                        scratch.stack.push(index);
+                        scratch.stack.push((index, neighbor));
                         let mut value = [true; 4];
                         value[direction.reverse() as usize] = false;
                         scratch.walls[index] = Some(value);
@@ -2936,7 +2945,7 @@ impl World {
                     }
                 }
             }
-            if scratch.stack.last() == Some(&current) {
+            if scratch.stack.last().map(|top| top.0) == Some(current) {
                 scratch.stack.pop();
                 if !previous_dead {
                     scratch.dead_ends.push(current);
@@ -2981,7 +2990,7 @@ impl World {
                         size,
                     }
                 };
-                self.entity_mut(entity).unwrap().kind = kind;
+                self.allocated_mut(entity).kind = kind;
             }
         }
         self.maze_scratch = scratch;

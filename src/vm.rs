@@ -152,14 +152,40 @@ pub struct CodeStateV1 {
 #[derive(Clone, Debug)]
 pub struct Activation {
     pub globals: u32,
+    /// Function scopes, innermost last. Change it only through `push_call`
+    /// and `pop_call`, which keep `scope` current.
     pub calls: Vec<u32>,
     pub value: Value,
     pub is_static: bool,
     pub current: Option<Location>,
+    /// The innermost function scope, or `globals`: read by every name lookup.
+    scope: u32,
 }
 impl Activation {
+    fn new(globals: u32, calls: Vec<u32>, current: Option<Location>) -> Self {
+        Self {
+            scope: calls.last().copied().unwrap_or(globals),
+            globals,
+            calls,
+            value: Value::Null,
+            is_static: false,
+            current,
+        }
+    }
+    #[inline]
     fn scope(&self) -> u32 {
-        self.calls.last().copied().unwrap_or(self.globals)
+        self.scope
+    }
+    #[inline]
+    fn push_call(&mut self, scope: u32) {
+        self.calls.push(scope);
+        self.scope = scope;
+    }
+    #[inline]
+    fn pop_call(&mut self) -> Option<u32> {
+        let scope = self.calls.pop();
+        self.scope = self.calls.last().copied().unwrap_or(self.globals);
+        scope
     }
 }
 
@@ -888,13 +914,7 @@ impl Vm {
         let globals = self.new_globals("__main__");
         let unit = self.root_unit(module, 0);
         let mut thread = Thread::new(
-            Activation {
-                globals,
-                calls: vec![],
-                value: Value::Null,
-                is_static: false,
-                current: None,
-            },
+            Activation::new(globals, vec![], None),
             random,
             start_ops,
             drone_id,
@@ -954,13 +974,7 @@ impl Vm {
         let arguments = self.heap.alloc(Object::Sequence(arguments));
         self.codes[module as usize].cache_value(node, arguments);
         let mut thread = Thread::new(
-            Activation {
-                globals,
-                calls: vec![scope],
-                value: Value::Null,
-                is_static: false,
-                current,
-            },
+            Activation::new(globals, vec![scope], current),
             random,
             start_ops,
             drone_id,

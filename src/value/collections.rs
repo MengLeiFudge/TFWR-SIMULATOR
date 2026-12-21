@@ -75,6 +75,52 @@ impl Table {
             }
         }
     }
+    /// Whether a deep copy of this table, made of scalar leaves only (nothing
+    /// to copy or trace), would rebuild it exactly (see `canonical`).
+    pub(super) fn copies_as_shared(&self) -> bool {
+        self.canonical(true)
+    }
+    /// Whether a deep copy would rebuild this table's layout exactly, apart
+    /// from merging keys that are equal (which `Heap::copies_canonically`
+    /// rules out). A copy inserts the live entries in slot order into
+    /// `grown_capacity(count)` buckets, with one version step per entry: so
+    /// the table has no free slots, that bucket count, the chains of inserts
+    /// in slot order, and a version equal to its count. Hashes are fixed for
+    /// the session, so the stored ones are the ones a copy would compute.
+    pub(super) fn canonical(&self, scalar_only: bool) -> bool {
+        if self.count == 0
+            || self.version as usize != self.count
+            || !self.free.is_empty()
+            || self.entries.len() != self.count
+            || self.buckets.len() != Self::grown_capacity(self.count)
+        {
+            return false;
+        }
+        let capacity = self.buckets.len();
+        let mut last: Vec<Option<Slot>> = vec![None; capacity];
+        for (index, entry) in self.entries.iter().enumerate() {
+            let Some(entry) = entry else {
+                return false;
+            };
+            let scalar = |value: Value| !matches!(value, Value::Object(_) | Value::Null);
+            let value_copies = if self.is_set {
+                matches!(entry.value, Value::None)
+            } else {
+                scalar(entry.value)
+            };
+            if scalar_only && (!scalar(entry.key) || !value_copies) {
+                return false;
+            }
+            let bucket = entry.hash as usize % capacity;
+            if entry.next.map(Slot::index) != last[bucket].map(Slot::index) {
+                return false;
+            }
+            last[bucket] = Some(Slot::new(index));
+        }
+        last.iter()
+            .zip(&self.buckets)
+            .all(|(last, bucket)| last.map(Slot::index) == bucket.map(Slot::index))
+    }
     /// Appends an entry without growing. The caller has sized the buckets
     /// and the table has no free slots.
     pub(super) fn push_entry(&mut self, key: Value, value: Value, hash: i32) {

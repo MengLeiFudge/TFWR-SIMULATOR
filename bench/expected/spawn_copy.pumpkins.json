@@ -1,0 +1,498 @@
+{
+  "schema": "tfwr-sim-batch-v1",
+  "mode": "normal",
+  "rng_policies": false,
+  "entropy": "repeatable",
+  "entry": "spawn_copy",
+  "leaderboard": "pumpkins",
+  "first_seed": 1,
+  "last_seed": 4,
+  "requested": 4,
+  "completed": 4,
+  "passed": 0,
+  "failed": 4,
+  "native_game_validation": false,
+  "engine_parity": "development",
+  "runs": [
+    {
+      "schema": "tfwr-rust-result-v1",
+      "status": "finished",
+      "error": null,
+      "mode": "normal",
+      "rng_policies": false,
+      "entropy": "repeatable",
+      "entry": "spawn_copy",
+      "seed": 1,
+      "leaderboard": "pumpkins",
+      "simulated_ns": 53393722650,
+      "simulated_seconds": 53.39372265,
+      "global_operations": 324365.0,
+      "global_operations_bits": "4113cc3400000000",
+      "used_power": 59.54466666666666,
+      "goal_met": false,
+      "goal_type": "resources",
+      "items": {
+        "bamboo": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "block": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "bone": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "cactus": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "carrot": {
+          "value": 1000000000.0,
+          "bits": "41cdcd6500000000"
+        },
+        "coal": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "dynamite": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "fertilizer": {
+          "value": 42.0,
+          "bits": "4045000000000000"
+        },
+        "gold": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "hay": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "iron": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "mushroom": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "piggy": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "power": {
+          "value": 999999187.8778342,
+          "bits": "41cdcd6369f05cdf"
+        },
+        "pumpkin": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "quartz": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "rice": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "water": {
+          "value": 1366.0,
+          "bits": "4095580000000000"
+        },
+        "weird_substance": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "wood": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        }
+      },
+      "output": [
+        "99207"
+      ],
+      "output_utf16_units": [
+        [
+          57,
+          57,
+          50,
+          48,
+          55
+        ]
+      ],
+      "events": 5911,
+      "final_drones": 1
+    },
+    {
+      "schema": "tfwr-rust-result-v1",
+      "status": "finished",
+      "error": null,
+      "mode": "normal",
+      "rng_policies": false,
+      "entropy": "repeatable",
+      "entry": "spawn_copy",
+      "seed": 2,
+      "leaderboard": "pumpkins",
+      "simulated_ns": 53393722650,
+      "simulated_seconds": 53.39372265,
+      "global_operations": 324365.0,
+      "global_operations_bits": "4113cc3400000000",
+      "used_power": 59.54466666666666,
+      "goal_met": false,
+      "goal_type": "resources",
+      "items": {
+        "bamboo": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "block": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "bone": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "cactus": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "carrot": {
+          "value": 1000000000.0,
+          "bits": "41cdcd6500000000"
+        },
+        "coal": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "dynamite": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "fertilizer": {
+          "value": 42.0,
+          "bits": "4045000000000000"
+        },
+        "gold": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "hay": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "iron": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "mushroom": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "piggy": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "power": {
+          "value": 999999187.8778342,
+          "bits": "41cdcd6369f05cdf"
+        },
+        "pumpkin": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "quartz": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "rice": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "water": {
+          "value": 1366.0,
+          "bits": "4095580000000000"
+        },
+        "weird_substance": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "wood": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        }
+      },
+      "output": [
+        "99207"
+      ],
+      "output_utf16_units": [
+        [
+          57,
+          57,
+          50,
+          48,
+          55
+        ]
+      ],
+      "events": 5911,
+      "final_drones": 1
+    },
+    {
+      "schema": "tfwr-rust-result-v1",
+      "status": "finished",
+      "error": null,
+      "mode": "normal",
+      "rng_policies": false,
+      "entropy": "repeatable",
+      "entry": "spawn_copy",
+      "seed": 3,
+      "leaderboard": "pumpkins",
+      "simulated_ns": 53393722650,
+      "simulated_seconds": 53.39372265,
+      "global_operations": 324365.0,
+      "global_operations_bits": "4113cc3400000000",
+      "used_power": 59.54466666666666,
+      "goal_met": false,
+      "goal_type": "resources",
+      "items": {
+        "bamboo": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "block": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "bone": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "cactus": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "carrot": {
+          "value": 1000000000.0,
+          "bits": "41cdcd6500000000"
+        },
+        "coal": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "dynamite": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "fertilizer": {
+          "value": 42.0,
+          "bits": "4045000000000000"
+        },
+        "gold": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "hay": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "iron": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "mushroom": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "piggy": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "power": {
+          "value": 999999187.8778342,
+          "bits": "41cdcd6369f05cdf"
+        },
+        "pumpkin": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "quartz": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "rice": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "water": {
+          "value": 1366.0,
+          "bits": "4095580000000000"
+        },
+        "weird_substance": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "wood": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        }
+      },
+      "output": [
+        "99207"
+      ],
+      "output_utf16_units": [
+        [
+          57,
+          57,
+          50,
+          48,
+          55
+        ]
+      ],
+      "events": 5911,
+      "final_drones": 1
+    },
+    {
+      "schema": "tfwr-rust-result-v1",
+      "status": "finished",
+      "error": null,
+      "mode": "normal",
+      "rng_policies": false,
+      "entropy": "repeatable",
+      "entry": "spawn_copy",
+      "seed": 4,
+      "leaderboard": "pumpkins",
+      "simulated_ns": 53393722650,
+      "simulated_seconds": 53.39372265,
+      "global_operations": 324365.0,
+      "global_operations_bits": "4113cc3400000000",
+      "used_power": 59.54466666666666,
+      "goal_met": false,
+      "goal_type": "resources",
+      "items": {
+        "bamboo": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "block": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "bone": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "cactus": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "carrot": {
+          "value": 1000000000.0,
+          "bits": "41cdcd6500000000"
+        },
+        "coal": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "dynamite": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "fertilizer": {
+          "value": 42.0,
+          "bits": "4045000000000000"
+        },
+        "gold": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "hay": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "iron": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "mushroom": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "piggy": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "power": {
+          "value": 999999187.8778342,
+          "bits": "41cdcd6369f05cdf"
+        },
+        "pumpkin": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "quartz": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "rice": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "water": {
+          "value": 1366.0,
+          "bits": "4095580000000000"
+        },
+        "weird_substance": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        },
+        "wood": {
+          "value": 0.0,
+          "bits": "0000000000000000"
+        }
+      },
+      "output": [
+        "99207"
+      ],
+      "output_utf16_units": [
+        [
+          57,
+          57,
+          50,
+          48,
+          55
+        ]
+      ],
+      "events": 5911,
+      "final_drones": 1
+    }
+  ],
+  "sources_sha256": {
+    "spawn_copy": "038f74302217efa874ec1f40d2337145aa7969bfae82ecd31372fa98cd4e056d"
+  },
+  "compiler_manifest": {
+    "mode": "normal",
+    "entry": "spawn_copy",
+    "rng_references": [],
+    "modules": {
+      "spawn_copy": {
+        "output_sha256": "038f74302217efa874ec1f40d2337145aa7969bfae82ecd31372fa98cd4e056d"
+      }
+    }
+  },
+  "request_sha256": "208e9f685d388167ec14bbfcace5cea30effb724b18dd39ecd12728f3b7818ea",
+  "standalone": true,
+  "game_sha256": {
+    "Managed/Core.dll": "da7373f9a634a9a31aa069a1df0f85d970051de1c3df2d849e60bb2448c9f924",
+    "Managed/Utils.dll": "ff1a4622a364286a3a7e5e81a52768bc5eeb3a24f05dfe7ded7b1a7f7420e766",
+    "globalgamemanagers.assets": "c976979af3a242fd907f10f1d7fca92658a698f09c6ccc2a7c7bf886e84afdb2",
+    "level0": "bad660987e8a105d05cce3e9e60ceb511fbc37b8a9755e56438c994afd21afde",
+    "resources.assets": "89faf3c6302425330a75ee4dac05dea1095a30ab38ca6184a3e6f2a924eafedc",
+    "sharedassets0.assets": "dfb6b7696c63c34ff7922c06165cd8ffa5baf28ded49359f62adb15a59cdd621"
+  },
+  "asset_sha256": "b6f93bcce3042b71fabe6615bd5cb4e6ca24a7613c4b4a5ee6b6cca7647b3ba8"
+}

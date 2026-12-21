@@ -276,8 +276,7 @@ impl Server {
             ENTRY,
             vec![(ENTRY.to_owned(), code.to_owned())],
         )?;
-        let request = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-        let prepared = match run::Prepared::prepare(Arc::clone(&self.catalogue), &request)? {
+        let prepared = match run::Prepared::prepare_value(Arc::clone(&self.catalogue), &request)? {
             run::Preparation::Ready(prepared) => prepared,
             run::Preparation::ParseError(report) => {
                 return Ok(json!({"parse_error": describe(&report)}));

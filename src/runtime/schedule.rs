@@ -51,12 +51,9 @@ fn test(words: &[u64], id: usize) -> bool {
 }
 #[inline]
 fn assign(words: &mut [u64], id: usize, value: bool) {
-    let bit = 1 << (id & 63);
-    if value {
-        words[id >> 6] |= bit;
-    } else {
-        words[id >> 6] &= !bit;
-    }
+    let shift = id & 63;
+    let word = &mut words[id >> 6];
+    *word = (*word & !(1 << shift)) | (u64::from(value) << shift);
 }
 fn odd(value: f64) -> bool {
     value.is_nan() || value.to_bits() == (-0.0_f64).to_bits()
@@ -67,6 +64,15 @@ impl Schedule {
         self.ops.len()
     }
     pub(super) fn refresh_all(&mut self, states: &[Option<Box<Thread>>]) {
+        // With the same rows, rewriting each row sets every bit in use, and
+        // the bits past the last row are still clear.
+        if self.ops.len() == states.len() {
+            for (id, state) in states.iter().enumerate() {
+                self.set_row(id, state.as_deref());
+            }
+            self.stale = false;
+            return;
+        }
         let words = states.len().div_ceil(64);
         self.ops.clear();
         self.ops.resize(states.len(), 0.0);
@@ -197,13 +203,17 @@ impl Schedule {
     /// Without NaN or negative zero the ordered minimum is the plain minimum,
     /// which four independent lanes find without one long dependency chain.
     fn plain_minimum(&self) -> f64 {
-        let mut lanes = [f64::INFINITY; 4];
-        let (chunks, rest) = self.running_ops.as_chunks::<4>();
+        // Selects, not branches, so the lanes become vector minimums.
+        let mut lanes = [f64::INFINITY; 8];
+        let (chunks, rest) = self.running_ops.as_chunks::<8>();
         for chunk in chunks {
-            for (lane, &value) in lanes.iter_mut().zip(chunk) {
-                if value < *lane {
-                    *lane = value;
-                }
+            for index in 0..8 {
+                let value = chunk[index];
+                lanes[index] = if value < lanes[index] {
+                    value
+                } else {
+                    lanes[index]
+                };
             }
         }
         for (lane, &value) in lanes.iter_mut().zip(rest) {
