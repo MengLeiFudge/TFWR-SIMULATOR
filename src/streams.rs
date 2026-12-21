@@ -44,11 +44,12 @@ struct NativeGenerator {
 }
 impl NativeGenerator {
     fn from_os() -> Result<Self> {
-        let mut key = [0_u8; 32];
-        getrandom::fill(&mut key).map_err(|error| StreamError::Entropy(error.to_string()))?;
-        Ok(Self {
+        Ok(Self::from_key(Entropy::native_key()?))
+    }
+    fn from_key(key: [u8; 32]) -> Self {
+        Self {
             cipher: chacha20::ChaCha8::new(&key.into(), &[0_u8; 12].into()),
-        })
+        }
     }
     fn fill(&mut self, output: &mut [u8]) {
         output.fill(0);
@@ -103,6 +104,24 @@ impl Entropy {
                 pool: vec![],
                 position: 0,
                 generator: None,
+            },
+        )
+    }
+    /// One OS read: the key of a native entropy stream.
+    pub fn native_key() -> Result<[u8; 32]> {
+        let mut key = [0_u8; 32];
+        getrandom::fill(&mut key).map_err(|error| StreamError::Entropy(error.to_string()))?;
+        Ok(key)
+    }
+    /// Native entropy from a key read in advance, so that the same stream
+    /// can be produced again.
+    pub fn native_keyed(key: [u8; 32]) -> Self {
+        Self::new(
+            EntropyKind::NativeOs,
+            EntropyState::NativeOs {
+                pool: vec![],
+                position: 0,
+                generator: Some(Box::new(NativeGenerator::from_key(key))),
             },
         )
     }

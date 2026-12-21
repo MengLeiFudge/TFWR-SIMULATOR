@@ -35,3 +35,7 @@ unsafe_code = "forbid"
 [[example]]
 name = "pgo_build"
 path = "tools/pgo_build.rs"
+
+[[example]]
+name = "bench"
+path = "tools/bench.rs"

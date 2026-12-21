@@ -250,7 +250,7 @@ fn copied(heap: &mut Heap, source: Value) -> (String, Option<&'static str>) {
         .deep_copy(source, &mut copies)
         .err()
         .map(|error| error.key);
-    let target = Value::Object(copies.objects[&source.object().unwrap()]);
+    let target = Value::Object(copies.objects.get(source.object().unwrap()).unwrap());
     (
         format!("{:?}", heap.table_snapshot_v1(target).unwrap()),
         failure,

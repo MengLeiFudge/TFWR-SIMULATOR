@@ -1,0 +1,6 @@
+# script        leaderboard         seeds   (an optional fourth word "mining" adds the Mining DLC)
+interp          hay_single          4
+drones          sunflowers          4
+spawn_copy      pumpkins            4
+maze            maze                2
+maze            maze_single         4

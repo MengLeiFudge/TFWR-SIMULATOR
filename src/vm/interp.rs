@@ -133,7 +133,7 @@ impl Vm {
         macro_rules! seq_push {
             () => {
                 let sequence = *thread.stack.last().unwrap();
-                let Some(Object::Sequence(values)) = self.heap.get_mut(sequence) else {
+                let Some(values) = self.heap.sequence_mut(sequence) else {
                     unreachable!()
                 };
                 values.push(thread.active.value);
@@ -142,7 +142,7 @@ impl Vm {
         macro_rules! seq_begin {
             ($slot:expr, $capacity:expr) => {
                 let value = if let Some(value) = self.codes[module as usize].take_slot($slot) {
-                    let Some(Object::Sequence(values)) = self.heap.get_mut(value) else {
+                    let Some(values) = self.heap.sequence_mut(value) else {
                         unreachable!()
                     };
                     values.clear();
@@ -199,7 +199,7 @@ impl Vm {
                 let dynamic_free = current_game_rules && !is_static && function.is_free;
                 let arguments = thread.active.value;
                 if let Some(receiver) = receiver {
-                    let Some(Object::Sequence(values)) = self.heap.get_mut(arguments) else {
+                    let Some(values) = self.heap.sequence_mut(arguments) else {
                         fail!("InvalidCastException");
                     };
                     values.insert(0, receiver);
@@ -306,9 +306,9 @@ impl Vm {
                 self.enter(thread, module, node, dependency);
                 pc += 1;
             }
-            let op = unit.ops[pc];
+            let at = pc;
             pc += 1;
-            match op {
+            match unit.ops[at] {
                 Op::Achievement { key } => {
                     check!(host.achievement(key));
                 }
@@ -456,7 +456,7 @@ impl Vm {
                             }
                         };
                         if let Some((argument, stable)) = argument {
-                            let Some(Object::Sequence(values)) = self.heap.get_mut(sequence) else {
+                            let Some(values) = self.heap.sequence_mut(sequence) else {
                                 unreachable!()
                             };
                             values.clear();
@@ -503,8 +503,14 @@ impl Vm {
                     pc += 2;
                     call_arguments!(call.node);
                 }
-                Op::Construct { kind } => {
+                Op::Construct { kind, node } => {
                     let values = check!(self.sequence(thread.active.value));
+                    if let Some(sharing) = self.heap.sharing_mut() {
+                        sharing.set_site(
+                            self.codes[module as usize].origin.wrapping_mul(0x9E37_79B1)
+                                ^ node.wrapping_add(1),
+                        );
+                    }
                     let (value, steps) = match kind {
                         Construct::List => {
                             let count = values.len().max(1);
@@ -526,6 +532,10 @@ impl Vm {
                             (set, check!(self.heap.size(set)).max(1) as usize)
                         }
                     };
+                    if let Some(sharing) = self.heap.sharing_mut() {
+                        sharing.set_site(0);
+                    }
+                    self.heap.constructed(value);
                     thread.active.value = value;
                     thread.active.is_static = false;
                     charge!(steps as f64);
@@ -758,7 +768,10 @@ impl Vm {
                         Some(check!(self.heap.namespace_lookup(left, name)).0)
                     };
                     let result = check!(self.assigned_value(before, rhs, op.text()));
-                    check!(self.heap.namespace_set(left, name.clone(), result.value));
+                    check!(
+                        self.heap
+                            .namespace_set(left, name.to_string(), result.value)
+                    );
                     charge!(f64::from(result.steps + extra));
                 }
                 Op::AssignIndex { op } => {
@@ -817,7 +830,7 @@ impl Vm {
                         },
                         Some(location!(node)),
                     );
-                    thread.active.calls.push(scope);
+                    thread.active.push_call(scope);
                     thread.call_depth += 1;
                     self.codes[callee as usize].cache_value(function_node, arguments);
                     save!();
@@ -862,7 +875,7 @@ impl Vm {
                         }
                         fail!("error_wrong_number_args");
                     }
-                    if matches!(op, Op::FunctionCheck { .. }) {
+                    if matches!(unit.ops[at], Op::FunctionCheck { .. }) {
                         continue;
                     }
                     self.enter(thread, module, node, 0);
@@ -872,7 +885,7 @@ impl Vm {
                     let arguments = self.codes[module as usize]
                         .cached(node as usize)
                         .expect("function arguments");
-                    let Some(Object::Sequence(values)) = self.heap.get_mut(arguments) else {
+                    let Some(values) = self.heap.sequence_mut(arguments) else {
                         unreachable!()
                     };
                     values.push(thread.active.value);
@@ -1061,16 +1074,14 @@ impl Vm {
                     thread.modules.insert(name, loaded);
                     let active = std::mem::replace(
                         &mut thread.active,
-                        Activation {
+                        Activation::new(
                             globals,
-                            calls: vec![],
-                            value: Value::Null,
-                            is_static: false,
-                            current: Some(Location {
+                            vec![],
+                            Some(Location {
                                 module: code,
                                 node: root,
                             }),
-                        },
+                        ),
                     );
                     save!();
                     let root_unit = self.root_unit(code, depth);
@@ -1119,7 +1130,7 @@ impl Vm {
         let frame = thread.frames.pop().unwrap();
         thread.stack.truncate(frame.values as usize);
         thread.iterators.truncate(frame.iterators as usize);
-        if let Some(scope) = thread.active.calls.pop()
+        if let Some(scope) = thread.active.pop_call()
             && !unit.captures
         {
             self.release_scope(scope);

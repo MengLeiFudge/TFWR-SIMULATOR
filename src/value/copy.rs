@@ -1,13 +1,60 @@
 use super::*;
 use crate::fxhash::FxHashMap;
-use std::collections::hash_map;
 
+/// The copies made so far of each object, by object index. Clearing starts
+/// a new epoch instead of touching every entry.
 #[derive(Default, Debug)]
+pub struct ObjectCopies {
+    epochs: Vec<u32>,
+    targets: Vec<ObjId>,
+    epoch: u32,
+}
+impl ObjectCopies {
+    #[inline]
+    pub fn get(&self, id: ObjId) -> Option<ObjId> {
+        let index = id.0 as usize;
+        (self.epochs.get(index) == Some(&self.epoch)).then(|| self.targets[index])
+    }
+    #[inline]
+    fn insert(&mut self, id: ObjId, target: ObjId) {
+        let index = id.0 as usize;
+        if index >= self.epochs.len() {
+            let len = (index + 1).max(self.epochs.len() * 2);
+            self.epochs.resize(len, 0);
+            self.targets.resize(len, ObjId(0));
+        }
+        self.epochs[index] = self.epoch;
+        self.targets[index] = target;
+    }
+    fn clear(&mut self) {
+        // Epoch 0 marks entries never written.
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epochs.fill(0);
+            self.epoch = 1;
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct CloneMap {
-    pub objects: FxHashMap<ObjId, ObjId>,
+    pub objects: ObjectCopies,
     pub stores: FxHashMap<StoreId, StoreId>,
     pub scopes: FxHashMap<u32, u32>,
     pub modules: FxHashMap<StoreId, ObjId>,
+}
+impl Default for CloneMap {
+    fn default() -> Self {
+        Self {
+            objects: ObjectCopies {
+                epoch: 1,
+                ..ObjectCopies::default()
+            },
+            stores: FxHashMap::default(),
+            scopes: FxHashMap::default(),
+            modules: FxHashMap::default(),
+        }
+    }
 }
 impl CloneMap {
     /// Forgets every copy and keeps the capacity, for the next group.
@@ -130,11 +177,13 @@ impl Heap {
         ) {
             return Ok(value);
         }
-        // One probe finds an earlier copy or the slot its copy will take.
-        let vacant = match copies.objects.entry(id) {
-            hash_map::Entry::Occupied(copy) => return Ok(Value::Object(*copy.get())),
-            hash_map::Entry::Vacant(vacant) => vacant,
-        };
+        if self.sharing.is_some() && self.share(id) {
+            return Ok(value);
+        }
+        let slot = self.objects[id.0 as usize].as_ref().expect("live value");
+        if let Some(copy) = copies.objects.get(id) {
+            return Ok(Value::Object(copy));
+        }
         // Memoize distinct handles even when the payload can be shared. A
         // nested handle needs recursive copying, and Null must still fail at
         // its original position with the earlier elements visible.
@@ -149,7 +198,18 @@ impl Heap {
                 let Some(HeapObject::Owned(object)) = slot.take() else {
                     unreachable!()
                 };
-                let shared = std::sync::Arc::new(object);
+                let shared = std::rc::Rc::new(object);
+                *slot = Some(HeapObject::Shared(shared.clone()));
+                Some(shared)
+            }
+            HeapObject::Owned(Object::Dict(table) | Object::Set(table))
+                if table.copies_as_shared() && self.distinct_keys(table) =>
+            {
+                let slot = &mut self.objects[id.0 as usize];
+                let Some(HeapObject::Owned(object)) = slot.take() else {
+                    unreachable!()
+                };
+                let shared = std::rc::Rc::new(object);
                 *slot = Some(HeapObject::Shared(shared.clone()));
                 Some(shared)
             }
@@ -157,7 +217,7 @@ impl Heap {
         };
         if let Some(shared) = shared {
             let target = self.alloc_slot(HeapObject::Shared(shared));
-            vacant.insert(target.object().unwrap());
+            copies.objects.insert(id, target.object().unwrap());
             return Ok(target);
         }
         let object = self.get(value).unwrap();
@@ -210,7 +270,7 @@ impl Heap {
                 } else {
                     Object::List(vec![])
                 });
-                vacant.insert(target.object().unwrap());
+                copies.objects.insert(id, target.object().unwrap());
                 let mut elements = Vec::with_capacity(count);
                 for position in 0..count {
                     let element = match self.get(Value::Object(id)) {
@@ -250,7 +310,7 @@ impl Heap {
                 } else {
                     Object::Dict(Table::new(false, 0))
                 });
-                vacant.insert(target.object().unwrap());
+                copies.objects.insert(id, target.object().unwrap());
                 // The copy inserts the live entries in slot order. Nothing
                 // reads a dict or set during a copy (neither can be a key or
                 // part of one), so it is built aside and installed at the end.
@@ -296,7 +356,7 @@ impl Heap {
             }
             Kind::Module(module) => {
                 let target = self.alloc(Object::Sequence(vec![]));
-                vacant.insert(target.object().unwrap());
+                copies.objects.insert(id, target.object().unwrap());
                 copies
                     .modules
                     .insert(module.fields, target.object().unwrap());
@@ -312,7 +372,7 @@ impl Heap {
             }
             Kind::Function(placeholder) => {
                 let target = self.alloc(Object::Function(placeholder));
-                vacant.insert(target.object().unwrap());
+                copies.objects.insert(id, target.object().unwrap());
                 let Some(Object::Function(source)) = self.get(Value::Object(id)) else {
                     unreachable!()
                 };
@@ -343,6 +403,24 @@ impl Heap {
                 Ok(target)
             }
         }
+    }
+    /// Whether no two keys of `table` are equal. A copy compares keys with
+    /// equal hashes, so it would merge them.
+    pub(super) fn distinct_keys(&self, table: &Table) -> bool {
+        table.entries.iter().flatten().all(|entry| {
+            let mut next = entry.next;
+            while let Some(link) = next {
+                let other = table.entries[link.index()].as_ref().unwrap();
+                let mut steps = -1;
+                if other.hash == entry.hash
+                    && self.py_equals(other.key, entry.key, &mut steps) != Ok(false)
+                {
+                    return false;
+                }
+                next = other.next;
+            }
+            true
+        })
     }
     /// Values a deep copy returns unchanged: everything but `Null` that is
     /// not an object, and the objects copies share.

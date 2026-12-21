@@ -269,6 +269,24 @@ impl Direction {
     }
 }
 
+/// `value.wrapping_add(length) % length`, without the division for values
+/// at most one length outside `0..length`.
+#[inline]
+fn wrap_axis(value: i32, length: i32) -> i32 {
+    if length > 0 && length < i32::MAX / 3 {
+        if (0..length).contains(&value) {
+            return value;
+        }
+        if (-length..0).contains(&value) {
+            return value + length;
+        }
+        if (length..2 * length).contains(&value) {
+            return value - length;
+        }
+    }
+    value.wrapping_add(length) % length
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Size {
     pub width: i32,
@@ -284,8 +302,8 @@ impl Size {
     }
     pub fn wrap(self, position: Position) -> Position {
         Position::new(
-            position.x.wrapping_add(self.width) % self.width,
-            position.y.wrapping_add(self.height) % self.height,
+            wrap_axis(position.x, self.width),
+            wrap_axis(position.y, self.height),
         )
     }
     pub fn from_expansion(level: i32, limit: i32) -> Self {
@@ -323,6 +341,47 @@ impl Size {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrap_matches_the_modulo_form() {
+        let lengths = [
+            1,
+            2,
+            3,
+            7,
+            32,
+            1000,
+            i32::MAX / 3 - 1,
+            i32::MAX / 3,
+            i32::MAX,
+        ];
+        let mut values = vec![0, 1, -1, i32::MIN, i32::MAX, i32::MIN + 1, i32::MAX - 1];
+        for &length in &lengths {
+            for delta in [-2, -1, 0, 1, 2] {
+                for multiple in [-3_i64, -2, -1, 0, 1, 2, 3] {
+                    let value = multiple * length as i64 + delta;
+                    if let Ok(value) = i32::try_from(value) {
+                        values.push(value);
+                    }
+                }
+            }
+        }
+        for length in lengths {
+            for &value in &values {
+                assert_eq!(
+                    wrap_axis(value, length),
+                    value.wrapping_add(length) % length,
+                    "{value} {length}"
+                );
+            }
+            for value in -3 * 40..3 * 40 {
+                assert_eq!(
+                    wrap_axis(value, length),
+                    value.wrapping_add(length) % length
+                );
+            }
+        }
+    }
     #[test]
     fn timer_wins_execution_tie_and_cutoff_is_exclusive() {
         let mut clock = Clock::new();

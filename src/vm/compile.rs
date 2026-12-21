@@ -246,6 +246,7 @@ pub(super) enum Op {
     },
     Construct {
         kind: Construct,
+        node: u32,
     },
     Unary {
         node: u32,
@@ -395,7 +396,7 @@ pub(super) const NO_MEMBER: u32 = u32::MAX;
 /// One function body or module root.
 pub(super) struct Unit {
     pub ops: Vec<Op>,
-    pub texts: Vec<String>,
+    pub texts: Vec<std::rc::Rc<str>>,
     /// Interned namespace symbol of each text.
     pub symbols: Vec<u32>,
     /// Last namespace field position that held each symbol.
@@ -927,7 +928,10 @@ impl<'a> Builder<'a> {
                 if !matches!(kind, Construct::Tuple) {
                     self.blink(id);
                 }
-                self.emit(Op::Construct { kind });
+                self.emit(Op::Construct {
+                    kind,
+                    node: id as u32,
+                });
             }
             Form::Unary(op) => {
                 self.enter(id);

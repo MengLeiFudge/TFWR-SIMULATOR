@@ -93,40 +93,61 @@ impl MonoRandom {
         Ok(((sample * width as f64) as i64 + min as i64) as i32)
     }
 
-    /// One draw per byte, computed in runs. The pair index trails the written
-    /// index by 34 draws, so a run that wraps neither index reads only values
-    /// written before it started: the draws in a run are independent.
+    /// One draw per byte. Each draw subtracts the draws 34 and 55 before
+    /// it, so the stream is laid out as a line of draws: blocks of 32 depend
+    /// only on earlier blocks and are computed side by side. The last 55
+    /// draws then go back to the slots the per-draw path would have left.
     pub fn fill_bytes(&mut self, output: &mut [u8]) {
-        let mut done = 0;
-        while done < output.len() {
-            let write = if self.next >= 55 { 1 } else { self.next + 1 };
-            let read = if self.next_pair >= 55 {
-                1
-            } else {
-                self.next_pair + 1
-            };
-            let length = (output.len() - done).min(56 - write).min(56 - read);
-            let mut run = [0_i32; 34];
-            let run = &mut run[..length];
-            let written = &self.values[write..write + length];
-            let pairs = &self.values[read..read + length];
-            for ((slot, &value), &pair) in run.iter_mut().zip(written).zip(pairs) {
-                let mut value = value.wrapping_sub(pair);
-                if value == i32::MAX {
-                    value -= 1;
-                }
-                if value < 0 {
-                    value = value.wrapping_add(i32::MAX);
-                }
-                *slot = value;
+        // Short requests, such as 16-byte seeds, are cheaper one draw at a
+        // time than through the block buffer.
+        if output.len() < 128 {
+            for byte in output {
+                *byte = self.next_i32() as u8;
             }
-            self.values[write..write + length].copy_from_slice(run);
-            for (byte, value) in output[done..done + length].iter_mut().zip(run.iter()) {
-                *byte = *value as u8;
+            return;
+        }
+        const BLOCK: usize = 512;
+        let mut history = [0_i32; 55 + BLOCK + 32];
+        for chunk in output.chunks_mut(BLOCK) {
+            let count = chunk.len();
+            // Position (from slot 1) of the slot the next draw overwrites:
+            // it holds the draw from 55 draws ago, the oldest one.
+            let start = if self.next >= 55 { 0 } else { self.next };
+            let state = &mut self.values[1..];
+            history[..55 - start].copy_from_slice(&state[start..]);
+            history[55 - start..55].copy_from_slice(&state[..start]);
+            // Whole blocks of 32 past the end are computed too and ignored.
+            let mut index = 55;
+            while index < 55 + count {
+                let (past, current) = history.split_at_mut(index);
+                let older: &[i32; 32] = past[index - 55..index - 23].try_into().unwrap();
+                let pairs: &[i32; 32] = past[index - 34..index - 2].try_into().unwrap();
+                let current: &mut [i32; 32] = (&mut current[..32]).try_into().unwrap();
+                for lane in 0..32 {
+                    let value = older[lane].wrapping_sub(pairs[lane]);
+                    let value = value - i32::from(value == i32::MAX);
+                    current[lane] = value.wrapping_add((value >> 31) & i32::MAX);
+                }
+                index += 32;
             }
-            self.next = write + length - 1;
-            self.next_pair = read + length - 1;
-            done += length;
+            for (byte, &value) in chunk.iter_mut().zip(&history[55..55 + count]) {
+                *byte = value as u8;
+            }
+            let end = (start + count) % 55;
+            let latest = &history[count..count + 55];
+            state[end..].copy_from_slice(&latest[..55 - end]);
+            state[..end].copy_from_slice(&latest[55 - end..]);
+            let advance = |slot: usize| (if slot == 0 { 54 } else { slot - 1 } + count) % 55 + 1;
+            self.next = advance(self.next);
+            self.next_pair = advance(self.next_pair);
+        }
+    }
+
+    /// One `next_i32` per byte, for tests.
+    #[cfg(test)]
+    pub fn fill_bytes_by_draw(&mut self, output: &mut [u8]) {
+        for byte in output {
+            *byte = self.next_i32() as u8;
         }
     }
 }
@@ -134,6 +155,39 @@ impl MonoRandom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_fill_matches_the_per_draw_stream() {
+        let mut lengths = 0x1234_5678_u32;
+        for seed in [0, 1, -7, 12345, i32::MIN, i32::MAX] {
+            let mut fast = MonoRandom::new(seed);
+            let mut slow = MonoRandom::new(seed);
+            for round in 0..400 {
+                lengths ^= lengths << 13;
+                lengths ^= lengths >> 17;
+                lengths ^= lengths << 5;
+                let count = match round % 4 {
+                    0 => lengths % 8,
+                    1 => lengths % 70,
+                    2 => lengths % 600,
+                    _ => lengths % 5000,
+                } as usize;
+                let mut a = vec![0_u8; count];
+                let mut b = vec![0_u8; count];
+                fast.fill_bytes(&mut a);
+                slow.fill_bytes_by_draw(&mut b);
+                assert_eq!(a, b, "seed {seed} round {round} count {count}");
+                assert_eq!(
+                    fast.snapshot(),
+                    slow.snapshot(),
+                    "seed {seed} round {round}"
+                );
+                if round % 3 == 0 {
+                    assert_eq!(fast.next_i32(), slow.next_i32());
+                }
+            }
+        }
+    }
 
     #[test]
     fn invalid_ranges_do_not_advance_stream() {
