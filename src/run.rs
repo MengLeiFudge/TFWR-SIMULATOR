@@ -447,6 +447,7 @@ pub struct Prepared {
     /// Allocation sites that a run wrote after sharing their objects, learnt
     /// by every worker's seeds together, and how many runs were repeated.
     sharing: Mutex<(FxHashSet<u32>, u32)>,
+    counterfactual: Option<Arc<crate::counterfactual::Config>>,
 }
 
 impl Prepared {
@@ -633,9 +634,17 @@ impl Prepared {
                     .clone(),
             ),
         };
+        let counterfactual = match request.get("counterfactual") {
+            None => None,
+            Some(value) => crate::counterfactual::Config::from_json(value)?.map(Arc::new),
+        };
         // Pure scripts have no RNG or world reads, so one native AOT run
         // serves every seed in the batch.
-        let aot_result = if crate::aot::env_enabled() && globals.is_none() && maximum == i64::MAX {
+        let aot_result = if crate::aot::env_enabled()
+            && globals.is_none()
+            && maximum == i64::MAX
+            && counterfactual.is_none()
+        {
             crate::aot::compile_pure(&program, catalogue.current_game_rules)
                 .and_then(|compiled| compiled.run())
                 .map(Arc::new)
@@ -659,6 +668,7 @@ impl Prepared {
             compiler: compiler.clone(),
             request_sha256,
             sharing: Mutex::default(),
+            counterfactual,
         })))
     }
 
@@ -787,6 +797,11 @@ impl Prepared {
             vm.heap.enable_sharing(sharing);
         }
         let mut execution = Execution::new(world, vm, &self.entry)?;
+        if let Some(config) = &self.counterfactual {
+            execution.counterfactual = Some(Box::new(crate::counterfactual::Counterfactual::new(
+                Arc::clone(config),
+            )));
+        }
         let mut host = Services::new(
             Arc::clone(&self.catalogue),
             Box::new(OriginalCollation {
@@ -849,7 +864,7 @@ impl Prepared {
             })
             .collect();
         let goal = &self.config.goal;
-        let row = json!({
+        let mut row = json!({
             "schema": "tfwr-rust-result-v1",
             "status": status,
             "error": failure(&execution),
@@ -880,6 +895,11 @@ impl Prepared {
             },
             "final_drones": execution.world.drones.iter().flatten().count(),
         });
+        if let Some(cf) = &execution.counterfactual {
+            row["counterfactual"] = json!(true);
+            row["counterfactual_rules"] = cf.rules_json();
+            row["counterfactual_hits"] = cf.hits_json();
+        }
         *cache = execution.vm.take_cache();
         Ok((row, sharing))
     }

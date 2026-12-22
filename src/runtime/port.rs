@@ -209,6 +209,9 @@ pub trait SchedulerWorld {
         host: &mut impl Host,
         policy: EffectPolicy,
     ) -> Result<EffectReply, EffectError>;
+    fn ripen_under_drone(&mut self, _drone: usize) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 /// Standalone timer/horizon driver. Deliberately separate from SchedulerWorld.
 pub trait SimulationDriver: SchedulerWorld {
@@ -354,6 +357,9 @@ impl SchedulerWorld for World {
     }
     fn finish_execution(&mut self) -> Result<(), String> {
         World::finish_execution(self).map_err(|e| e.to_string())
+    }
+    fn ripen_under_drone(&mut self, drone: usize) -> Result<bool, String> {
+        World::ripen_under_drone(self, drone).map_err(|e| e.to_string())
     }
     fn script_random(&mut self, _: usize) -> Result<Option<MonoRandom>, String> {
         Ok(Some(MonoRandom::new(

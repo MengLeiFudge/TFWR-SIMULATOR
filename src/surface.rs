@@ -2360,6 +2360,34 @@ impl World {
             _ => entity.growth.as_ref().is_none_or(|growth| growth.grown),
         })
     }
+    /// Counterfactual `--poll-ripe`: immediately runs native maturation on an
+    /// unripe growable entity under `drone_id`.
+    pub fn ripen_under_drone(&mut self, drone_id: usize) -> Result<bool> {
+        let Some(drone) = self.drones.get(drone_id).and_then(Option::as_ref) else {
+            return Ok(false);
+        };
+        let position = drone.position;
+        let Some(id) = self.at(position).entity else {
+            return Ok(false);
+        };
+        if self.harvestable(id) {
+            return Ok(false);
+        }
+        let Some(entity) = self.entity_mut(id) else {
+            return Ok(false);
+        };
+        let Some(mut growth) = entity.growth.take() else {
+            return Ok(false);
+        };
+        let ripened = growth.instagrow(&mut self.clock);
+        if let Some(entity) = self.entity_mut(id) {
+            entity.growth = Some(growth);
+        }
+        if ripened {
+            self.fully_grown(id)?;
+        }
+        Ok(ripened)
+    }
     fn generic_yield_items(&self, id: EntityId) -> Result<([(usize, f64); 2], usize)> {
         let entity = self
             .entity(id)

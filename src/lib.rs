@@ -9,6 +9,7 @@ pub mod assets;
 pub mod ast;
 pub mod ast_trace;
 pub mod benchmark;
+pub mod counterfactual;
 pub mod crops;
 pub mod decimal;
 pub mod drone;

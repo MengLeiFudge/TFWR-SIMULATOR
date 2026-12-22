@@ -39,6 +39,8 @@ Simulate scripts from The Farmer Was Replaced without the game.
   --module PATH            Add a script from another directory (repeatable).
   --no-siblings            Include only the entry and explicit modules.
   --max-simulated-ns N     Limit simulated time in nanoseconds.
+  --act-cost SPEC          Counterfactual action cost rule (repeatable).
+  --poll-ripe SPEC         Counterfactual instant-ripen on can_harvest (repeatable).
   --json                   Print the full result as JSON.
 \nAsset options:
   --game-root PATH         Read data from this Steam installation.
@@ -100,6 +102,8 @@ struct Options {
     fail_fast: bool,
     repeatable: bool,
     csv: Option<PathBuf>,
+    act_cost: Vec<String>,
+    poll_ripe: Vec<String>,
 }
 
 pub(crate) fn dispatch(args: &[String]) -> ExitCode {
@@ -173,6 +177,8 @@ impl Options {
                 "--count" => result.count = Some(numeric(flag, &mut iter)?),
                 "--jobs" => result.jobs = Some(numeric(flag, &mut iter)?),
                 "--max-simulated-ns" => result.maximum = Some(numeric(flag, &mut iter)?),
+                "--act-cost" => result.act_cost.push(argument(flag, &mut iter)?.into()),
+                "--poll-ripe" => result.poll_ripe.push(argument(flag, &mut iter)?.into()),
                 "--" => {
                     result.set_entry(argument("script path", &mut iter)?)?;
                     if iter.next().is_some() {
@@ -223,7 +229,7 @@ impl Options {
         let entry = script_name(path)?;
         let sources = read_sources(path, &self.modules, !self.no_siblings)?;
         let settings = self.simulation.as_deref().map(read_json).transpose()?;
-        build_request(
+        let mut request = build_request(
             &RunSettings {
                 leaderboard: self.leaderboard.as_deref(),
                 simulation: settings.as_ref(),
@@ -233,7 +239,15 @@ impl Options {
             },
             entry,
             sources,
-        )
+        )?;
+        if !self.act_cost.is_empty() || !self.poll_ripe.is_empty() {
+            tfwr_sim::counterfactual::Config::parse(&self.act_cost, &self.poll_ripe)?;
+            request["counterfactual"] = json!({
+                "act_cost": self.act_cost,
+                "poll_ripe": self.poll_ripe,
+            });
+        }
+        Ok(request)
     }
 
     fn entropy(&self) -> run::EntropyMode {

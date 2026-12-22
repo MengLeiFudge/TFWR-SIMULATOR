@@ -57,6 +57,7 @@ pub struct Execution<W = World> {
     proven_generation: u64,
     phase: phases::PhaseState,
     schedule: Schedule,
+    pub counterfactual: Option<Box<crate::counterfactual::Counterfactual>>,
 }
 
 mod schedule;
@@ -98,6 +99,7 @@ impl<W: SchedulerWorld> Execution<W> {
             proven_generation: 0,
             phase: Default::default(),
             schedule: Schedule::default(),
+            counterfactual: None,
         })
     }
     /// Attach already-initialized native state(s), including exact StartOpCount,
@@ -133,6 +135,7 @@ impl<W: SchedulerWorld> Execution<W> {
             proven_generation: 0,
             phase: Default::default(),
             schedule: Schedule::default(),
+            counterfactual: None,
         }
     }
     /// Every drone's thread, by drone slot.
@@ -626,6 +629,17 @@ impl<W: SchedulerWorld> Execution<W> {
                     if count >= self.world.max_drones() {
                         value = Value::None;
                     } else {
+                        let spawn_ops = if let Some(cf) = self.counterfactual.as_deref_mut() {
+                            cf.charge(
+                                &self.vm,
+                                code,
+                                state.active.current,
+                                self.world.action_ops(),
+                                false,
+                            )?
+                        } else {
+                            self.world.action_ops()
+                        };
                         let copied = self
                             .vm
                             .copy_values(args)
@@ -635,7 +649,7 @@ impl<W: SchedulerWorld> Execution<W> {
                                 parent: id,
                                 arguments: &copied,
                                 location: state.active.current,
-                                start_ops: self.global_ops + self.world.action_ops(),
+                                start_ops: self.global_ops + spawn_ops,
                             },
                             &mut self.vm,
                         )?;
@@ -650,7 +664,7 @@ impl<W: SchedulerWorld> Execution<W> {
                                 copied[0],
                                 copied[1..].to_vec(),
                                 random.unwrap_or_else(|| crate::random::MonoRandom::new(0)),
-                                self.global_ops + self.world.action_ops(),
+                                self.global_ops + spawn_ops,
                                 drone,
                                 state.active.current,
                             )
@@ -668,7 +682,7 @@ impl<W: SchedulerWorld> Execution<W> {
                         self.states[drone] = Some(Box::new(child));
                         #[cfg(feature = "ordinary-farm")]
                         self.world.confirmed_spawn();
-                        operations = self.world.action_ops();
+                        operations = spawn_ops;
                     }
                 }
                 builtin::WAIT_FOR | builtin::HAS_FINISHED => {
@@ -705,6 +719,14 @@ impl<W: SchedulerWorld> Execution<W> {
                 }
                 builtin::MAX_DRONES => value = Value::Number(self.world.max_drones() as f64),
                 _ => {
+                    if code == builtin::CAN_HARVEST
+                        && let Some(cf) = self.counterfactual.as_deref_mut()
+                        && cf.has_poll_rules()
+                        && let Some(rule_idx) = cf.match_poll_ripe(&self.vm, state.active.current)
+                        && self.world.ripen_under_drone(id)?
+                    {
+                        cf.record_poll_hit(rule_idx);
+                    }
                     let reply = self.world.apply_effect(
                         id,
                         &request,
@@ -769,6 +791,15 @@ impl<W: SchedulerWorld> Execution<W> {
                     };
                     value = reply.value;
                     operations = reply.operations;
+                    if let Some(cf) = self.counterfactual.as_deref_mut() {
+                        operations = cf.charge(
+                            &self.vm,
+                            code,
+                            state.active.current,
+                            operations,
+                            value == Value::Bool(false),
+                        )?;
+                    }
                     consumed_delta = reply.consumed_operations;
                     clear = reply.clear_spawned;
                     if code == builtin::JUMP {
