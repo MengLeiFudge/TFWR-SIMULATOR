@@ -25,9 +25,6 @@ const PAGE: &str = include_str!("index.html");
 const MAX_BODY: usize = 16 << 20;
 /// The pasted script's module name, as shown in error locations.
 const ENTRY: &str = "main";
-/// Each seed stops after this much simulated time, so a script that never
-/// reaches the goal cannot run forever. Every route takes well under it.
-const TIME_LIMIT_NS: i64 = 4 * 3600 * 1_000_000_000;
 
 struct Server {
     host: String,
@@ -280,7 +277,6 @@ impl Server {
                 simulation: None,
                 seed,
                 mining: *mining,
-                maximum: Some(TIME_LIMIT_NS),
             },
             ENTRY,
             vec![(ENTRY.to_owned(), code.to_owned())],
@@ -370,11 +366,14 @@ fn compact(row: &Value) -> Value {
 fn describe(row: &Value) -> String {
     let error = &row["error"];
     let Some(key) = error["key"].as_str() else {
-        if row["status"] == "simulation_limit" {
+        if row["status"] == "wall_timeout" {
             return format!(
-                "Did not reach the goal within {} hours",
-                TIME_LIMIT_NS / 3_600_000_000_000
+                "Exceeded hard per-seed wall-clock limit ({} s)",
+                run::HARD_MAX_RUN_WALL.as_secs()
             );
+        }
+        if row["status"] == "simulation_limit" {
+            return "Did not reach the goal within the simulation limit".into();
         }
         let reason = cli::failure_reason(row);
         let mut letters = reason.chars();

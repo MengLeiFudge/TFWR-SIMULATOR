@@ -19,6 +19,10 @@ use crate::{
 
 /// Distinct sites a batch may ban before it leaves sharing off.
 const MAX_SHARING_VIOLATIONS: u32 = 8;
+/// Hardcoded per-seed wall-clock limit (non-configurable).
+pub const HARD_MAX_RUN_WALL: std::time::Duration = std::time::Duration::from_secs(5);
+/// Hardcoded per-process wall-clock limit for CLI invocations (non-configurable).
+pub const HARD_MAX_PROCESS_WALL: std::time::Duration = std::time::Duration::from_secs(15);
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -815,6 +819,8 @@ impl Prepared {
                 .map_err(|error| format!("initial globals: {error:?}"))?;
         }
         let initialized = Instant::now();
+        let run_deadline = started + HARD_MAX_RUN_WALL;
+        execution.wall_deadline = Some(run_deadline);
         let (progress, events) = if let Some(aot_result) = &self.aot_result {
             for line in &aot_result.output {
                 host.output.push(line.encode_utf16().collect());
@@ -825,6 +831,12 @@ impl Prepared {
             let progress = loop {
                 let progress = execution.advance(self.maximum, &mut host)?;
                 events = events.wrapping_add(1);
+                if execution.wall_timed_out
+                    || (events & 1023 == 0 && Instant::now() >= run_deadline)
+                {
+                    execution.wall_timed_out = true;
+                    break progress;
+                }
                 if !matches!(progress, Progress::Timer | Progress::Execution)
                     || execution.vm.heap.sharing_violated()
                 {
@@ -842,13 +854,17 @@ impl Prepared {
             *cache = execution.vm.take_cache();
             return Ok((Json::Null, sharing));
         }
-        let status = match progress {
-            Progress::Finished => "finished",
-            Progress::Goal => "simulation_limit",
-            Progress::Deadlocked => "deadlocked",
-            Progress::Paused => "runtime_error",
-            Progress::Fault => "native_runtime_fault",
-            _ => unreachable!(),
+        let status = if execution.wall_timed_out {
+            "wall_timeout"
+        } else {
+            match progress {
+                Progress::Finished => "finished",
+                Progress::Goal => "simulation_limit",
+                Progress::Deadlocked => "deadlocked",
+                Progress::Paused => "runtime_error",
+                Progress::Fault => "native_runtime_fault",
+                _ => unreachable!(),
+            }
         };
         let items: BTreeMap<_, _> = self
             .catalogue
@@ -864,10 +880,18 @@ impl Prepared {
             })
             .collect();
         let goal = &self.config.goal;
+        let run_error = if execution.wall_timed_out {
+            json!({
+                "key": "wall_timeout",
+                "limit_seconds": HARD_MAX_RUN_WALL.as_secs(),
+            })
+        } else {
+            failure(&execution)
+        };
         let mut row = json!({
             "schema": "tfwr-rust-result-v1",
             "status": status,
-            "error": failure(&execution),
+            "error": run_error,
             "mode": "normal",
             "rng_policies": false,
             "entropy": entropy.name(),
@@ -879,7 +903,7 @@ impl Prepared {
             "global_operations": execution.global_ops,
             "global_operations_bits": format!("{:016x}", execution.global_ops.to_bits()),
             "used_power": execution.world.used_power,
-            "goal_met": progress == Progress::Finished && goal.met(&execution.world),
+            "goal_met": !execution.wall_timed_out && progress == Progress::Finished && goal.met(&execution.world),
             "goal_type": match goal {
                 Goal::Simulation => "simulation",
                 Goal::Reset(_) => "reset",

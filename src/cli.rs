@@ -38,10 +38,11 @@ Simulate scripts from The Farmer Was Replaced without the game.
   --mining-dlc             Run with the Mining DLC (auto-enabled for DLC leaderboards).
   --module PATH            Add a script from another directory (repeatable).
   --no-siblings            Include only the entry and explicit modules.
-  --max-simulated-ns N     Limit simulated time in nanoseconds.
   --act-cost SPEC          Counterfactual action cost rule (repeatable).
   --poll-ripe SPEC         Counterfactual instant-ripen on can_harvest (repeatable).
   --json                   Print the full result as JSON.
+\nHardcoded safety limits (non-configurable):
+  Per-seed wall clock: 5 s; per-process wall clock: 15 s.
 \nAsset options:
   --game-root PATH         Read data from this Steam installation.
   --assets-dir PATH        Use a specific local asset bundle directory.
@@ -98,7 +99,6 @@ struct Options {
     leaderboard: Option<String>,
     simulation: Option<PathBuf>,
     mining: bool,
-    maximum: Option<i64>,
     fail_fast: bool,
     repeatable: bool,
     csv: Option<PathBuf>,
@@ -176,7 +176,6 @@ impl Options {
                 "--seed" => result.seed = Some(numeric(flag, &mut iter)?),
                 "--count" => result.count = Some(numeric(flag, &mut iter)?),
                 "--jobs" => result.jobs = Some(numeric(flag, &mut iter)?),
-                "--max-simulated-ns" => result.maximum = Some(numeric(flag, &mut iter)?),
                 "--act-cost" => result.act_cost.push(argument(flag, &mut iter)?.into()),
                 "--poll-ripe" => result.poll_ripe.push(argument(flag, &mut iter)?.into()),
                 "--" => {
@@ -198,8 +197,8 @@ impl Options {
             return Err("choose either --simulation or --leaderboard".into());
         }
         let seed = result.seed.unwrap_or(1);
-        if seed < 0 || result.maximum.is_some_and(|limit| limit < 0) {
-            return Err("--seed and --max-simulated-ns must be nonnegative".into());
+        if seed < 0 {
+            return Err("--seed must be nonnegative".into());
         }
         if let Some(count) = result.count
             && (count == 0 || u64::from(count) + seed as u64 > (1 << 31))
@@ -235,7 +234,6 @@ impl Options {
                 simulation: settings.as_ref(),
                 seed: self.seed.unwrap_or(1),
                 mining: self.mining,
-                maximum: self.maximum,
             },
             entry,
             sources,
@@ -259,6 +257,26 @@ impl Options {
     }
 
     fn execute(self) -> Result<ExitCode, String> {
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let watchdog_done = Arc::clone(&done_flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(run::HARD_MAX_PROCESS_WALL);
+            if !watchdog_done.load(Ordering::Acquire) {
+                eprintln!(
+                    "tfwr-sim: hard process wall-clock limit ({}s) exceeded; terminating.",
+                    run::HARD_MAX_PROCESS_WALL.as_secs()
+                );
+                std::process::exit(124);
+            }
+        });
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _guard = Guard(done_flag);
+
         run::prefetch_engine_hash();
         // The game data loads while the scripts are read. A request error
         // still comes first.
@@ -340,6 +358,9 @@ impl Options {
                     if self.fail_fast {
                         stop.store(true, Ordering::Relaxed);
                     }
+                }
+                if began.elapsed() >= run::HARD_MAX_PROCESS_WALL {
+                    stop.store(true, Ordering::Relaxed);
                 }
                 rows.lock().unwrap()[(seed - first) as usize] = Some(row);
                 let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -540,7 +561,6 @@ pub(crate) struct RunSettings<'a> {
     pub simulation: Option<&'a Value>,
     pub seed: i32,
     pub mining: bool,
-    pub maximum: Option<i64>,
 }
 
 /// Builds an engine request from module sources (the entry included).
@@ -593,9 +613,6 @@ pub(crate) fn build_request(
                 }
             }
         }
-    }
-    if let Some(maximum) = settings.maximum {
-        request["max_simulated_ns"] = Value::from(maximum);
     }
     Ok(request)
 }

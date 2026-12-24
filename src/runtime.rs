@@ -58,6 +58,8 @@ pub struct Execution<W = World> {
     phase: phases::PhaseState,
     schedule: Schedule,
     pub counterfactual: Option<Box<crate::counterfactual::Counterfactual>>,
+    pub wall_deadline: Option<std::time::Instant>,
+    pub wall_timed_out: bool,
 }
 
 mod schedule;
@@ -100,6 +102,8 @@ impl<W: SchedulerWorld> Execution<W> {
             phase: Default::default(),
             schedule: Schedule::default(),
             counterfactual: None,
+            wall_deadline: None,
+            wall_timed_out: false,
         })
     }
     /// Attach already-initialized native state(s), including exact StartOpCount,
@@ -136,6 +140,8 @@ impl<W: SchedulerWorld> Execution<W> {
             phase: Default::default(),
             schedule: Schedule::default(),
             counterfactual: None,
+            wall_deadline: None,
+            wall_timed_out: false,
         }
     }
     /// Every drone's thread, by drone slot.
@@ -235,19 +241,7 @@ impl<W: SchedulerWorld> Execution<W> {
                 }
                 self.execute(budget, host)?;
                 self.steps = self.steps.wrapping_add(1);
-                // Collection timing is unobservable; scale it with the live heap.
-                // Allowing twice the live heap between collections halves the
-                // tracing per allocation for about 1.6x the peak memory; with
-                // 12 seeds in parallel, Dynamite Multi still runs 11% faster.
-                if self.vm.heap.allocations_since_collection() > self.collection_threshold {
-                    let roots: Vec<_> = self.return_value.into_iter().collect();
-                    let collection = self
-                        .vm
-                        .collect(self.states.iter().flatten().map(|state| &**state), &roots)
-                        .map_err(|error| format!("VM collection: {error:?}"))?;
-                    self.collection_threshold =
-                        16384.max(4 * (collection.objects_live + collection.stores_live));
-                }
+                self.collect_if_needed()?;
                 Ok(if self.native_fault.is_some() {
                     Progress::Fault
                 } else if self.failure.is_some() {
@@ -284,6 +278,22 @@ impl<W: SchedulerWorld> Execution<W> {
         )?;
         Ok(())
     }
+    fn collect_if_needed(&mut self) -> Result<(), String> {
+        // Collection timing is unobservable; scale it with the live heap.
+        // Allowing twice the live heap between collections halves the
+        // tracing per allocation for about 1.6x the peak memory; with
+        // 12 seeds in parallel, Dynamite Multi still runs 11% faster.
+        if self.vm.heap.allocations_since_collection() > self.collection_threshold {
+            let roots: Vec<_> = self.return_value.into_iter().collect();
+            let collection = self
+                .vm
+                .collect(self.states.iter().flatten().map(|state| &**state), &roots)
+                .map_err(|error| format!("VM collection: {error:?}"))?;
+            self.collection_threshold =
+                16384.max(4 * (collection.objects_live + collection.stores_live));
+        }
+        Ok(())
+    }
     /// Standalone Execute invocation. Native integrations use the phase API.
     pub fn execute(&mut self, budget: Duration, host: &mut impl Host) -> Result<(), String> {
         if self.phase.pending.is_some() {
@@ -301,10 +311,22 @@ impl<W: SchedulerWorld> Execution<W> {
             self.schedule.matches(&self.states),
             "schedule rows differ from the threads"
         );
+        let mut rounds: u32 = 0;
         loop {
             let round = self.vm_round(target, host);
             if !self.commit_round(round, host)? {
                 break;
+            }
+            rounds = rounds.wrapping_add(1);
+            if rounds & 15 == 0 {
+                self.collect_if_needed()?;
+                if self
+                    .wall_deadline
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    self.wall_timed_out = true;
+                    break;
+                }
             }
         }
         Ok(())
