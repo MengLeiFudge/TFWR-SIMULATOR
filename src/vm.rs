@@ -6,7 +6,7 @@ use crate::{
     parse,
     random::MonoRandom,
     value::{
-        self, Collation, Function, Heap, Implementation, Object, StoreId, Value, ValueError,
+        self, Collation, Function, Heap, Implementation, Is, Object, StoreId, Value, ValueError,
         ValueFormatter, ValueIterator,
     },
 };
@@ -74,10 +74,14 @@ pub trait Host: Collation + ValueFormatter {
     fn tap_charge(&mut self, _drone: usize) -> Result<Option<f64>> {
         Ok(None)
     }
-    fn resource_value(&self, bag: &str, name: &str) -> Result<Value>;
+    fn resource_value(&self, bag: &str, name: &str, heap: &mut Heap) -> Result<Value>;
     fn constant_bag(&self, name: &str, heap: &mut Heap) -> Result<Value>;
     fn pow(&self, left: f64, right: f64) -> Result<f64>;
     fn output(&mut self, text: &[u16]) -> Result<()>;
+    /// How many lines were printed.
+    fn lines(&self) -> usize {
+        0
+    }
     /// External states must override this; never silently draw the unused Rust RNG.
     fn script_random(&mut self, thread: &mut Thread) -> Result<f64> {
         if thread.external_random {
@@ -342,7 +346,7 @@ impl Code {
         }
     }
     fn cached(&self, node: Id) -> Option<Value> {
-        let slot = self.compiled.sequence_slots[node] as usize;
+        let slot = self.compiled.sequence_slots[node.index()] as usize;
         self.cache
             .get(slot)
             .copied()
@@ -371,7 +375,7 @@ impl Code {
         }
     }
     fn cache_value(&mut self, node: Id, value: Value) {
-        let slot = self.compiled.sequence_slots[node];
+        let slot = self.compiled.sequence_slots[node.index()];
         self.set_slot(slot, value);
     }
     fn cache_values(&self) -> impl Iterator<Item = Value> + '_ {
@@ -397,6 +401,8 @@ pub struct CodeCache {
     environment: Option<Arc<Environment>>,
     programs: HashMap<String, Result<Arc<Program>>>,
     compiled: Vec<CachedCompile>,
+    /// The fast engine's code.
+    lowered: fast::Lowered,
 }
 
 struct CachedCompile {
@@ -475,7 +481,7 @@ impl Vm {
     pub fn valid_location(&self, location: Location) -> bool {
         self.codes
             .get(location.module as usize)
-            .is_some_and(|c| c.live && location.node < c.program.nodes.len())
+            .is_some_and(|c| c.live && location.node.index() < c.program.nodes.len())
     }
     pub fn scope_snapshot_v1(&self, id: u32) -> Result<ScopeSnapshotV1> {
         let s = self
@@ -657,9 +663,11 @@ impl Vm {
                 .is_some_and(|environment| Arc::ptr_eq(environment, &self.environment));
         if !same_sources {
             cache.programs.clear();
+            cache.lowered.clear();
         }
         if !self.heap.adopt_symbols(std::mem::take(&mut cache.symbols)) {
             cache.compiled.clear();
+            cache.lowered.clear();
         }
         cache.sources = Some(Arc::clone(&self.sources));
         cache.environment = Some(Arc::clone(&self.environment));
@@ -966,6 +974,7 @@ impl Vm {
         let Implementation::Script { module, node } = function.implementation else {
             return Err(ValueError::new("error_spawn_drone_builtin"));
         };
+        let node = Id::from(node);
         let location = Location { module, node };
         if !matches!(self.node(location).form, Form::Function { .. }) {
             return Err(ValueError::new("InvalidCastException"));
@@ -1146,7 +1155,7 @@ impl Vm {
     fn enter(&mut self, thread: &mut Thread, module: u32, node: u32, dependency: u8) {
         thread.active.current = Some(Location {
             module,
-            node: node as usize,
+            node: Id::from(node),
         });
         if dependency != 0
             && (self.observe_nodes
@@ -1180,7 +1189,7 @@ impl Vm {
                 compile::DEPENDENCIES[dependency as usize],
                 Location {
                     module,
-                    node: node as usize,
+                    node: Id::from(node),
                 },
             ));
         }
@@ -1192,23 +1201,22 @@ impl Vm {
         if known != Value::Null {
             return Ok(known);
         }
-        let Form::Literal(literal) = &self.codes[origin].program.nodes[node as usize].form else {
+        let program = &self.codes[origin].program;
+        let Form::Literal(literal) = program.nodes[node as usize].form else {
             unreachable!()
         };
         let value = match literal {
-            Literal::Number(x) => Value::Number(*x),
-            Literal::Bool(x) => Value::Bool(*x),
+            Literal::Number(x) => Value::Number(x.get()),
+            Literal::Bool(x) => Value::Bool(x),
             Literal::None => Value::None,
-            Literal::Direction(x) => Value::Direction(*x),
-            Literal::Text(units) => {
-                let units = units.clone();
-                self.heap.text(units)
-            }
-            Literal::Bag(name) => {
-                let name = name.clone();
-                host.constant_bag(&name, &mut self.heap)?
-            }
-            Literal::Resource { bag, name } => host.resource_value(bag, name)?,
+            Literal::Direction(x) => Value::Direction(x),
+            Literal::Text(text) => self.heap.text(program.texts[text as usize].clone()),
+            Literal::Bag(bag) => host.constant_bag(ast::BAGS[usize::from(bag)], &mut self.heap)?,
+            Literal::Resource { bag, name } => host.resource_value(
+                ast::BAGS[usize::from(bag)],
+                &program.words[name],
+                &mut self.heap,
+            )?,
         };
         self.codes[origin].literals[slot] = value;
         Ok(value)
@@ -1237,6 +1245,7 @@ impl Vm {
 
 mod builtins;
 mod compile;
+pub(crate) mod fast;
 mod input;
 pub mod interp;
 mod memory;
@@ -1378,7 +1387,7 @@ for i in range(3):
         fn tap_charge(&mut self, _: usize) -> Result<Option<f64>> {
             Ok(self.tap_ops)
         }
-        fn resource_value(&self, _: &str, _: &str) -> Result<Value> {
+        fn resource_value(&self, _: &str, _: &str, _: &mut Heap) -> Result<Value> {
             Err(ValueError::new("unused_resource"))
         }
         fn constant_bag(&self, _: &str, _: &mut Heap) -> Result<Value> {
@@ -1553,8 +1562,16 @@ for i in range(3):
             vm.defer_functions = defer;
             let mut thread = vm.start("entry", MonoRandom::new(1), 0.0, 0).unwrap();
             let module = vm.loaded["entry"];
-            let unused = vm.codes[module as usize].program.functions["unused"];
-            let outer = vm.codes[module as usize].program.functions["outer"];
+            let unused = vm.codes[module as usize]
+                .program
+                .function("unused")
+                .unwrap()
+                .node;
+            let outer = vm.codes[module as usize]
+                .program
+                .function("outer")
+                .unwrap()
+                .node;
             assert_eq!(
                 vm.function_locals_v1(Location {
                     module,

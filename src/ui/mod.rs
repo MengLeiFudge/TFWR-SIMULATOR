@@ -16,15 +16,18 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    thread,
     time::{Duration, Instant},
 };
 use tfwr_sim::{assets::Catalogue, run};
 
 const PAGE: &str = include_str!("index.html");
 const MAX_BODY: usize = 16 << 20;
-/// The pasted script's module name, as shown in error locations.
-const ENTRY: &str = "main";
+/// How much of a seed's output the page gets.
+const MAX_LINES: usize = 2000;
+const MAX_OUTPUT: usize = 200_000;
+/// Each seed also stops after about this many lines of output, which would
+/// take up all memory.
+const MOST_LINES: usize = 1_000_000;
 
 struct Server {
     host: String,
@@ -37,10 +40,12 @@ struct Server {
 }
 
 struct Job {
+    /// The script that runs.
+    entry: String,
     total: u32,
     began: Instant,
-    rows: Mutex<Vec<Value>>,
-    stop: AtomicBool,
+    rows: Mutex<Vec<Row>>,
+    stop: Arc<AtomicBool>,
     finished: Mutex<Option<f64>>,
 }
 
@@ -99,9 +104,10 @@ pub(crate) fn command(args: &[String]) -> Result<ExitCode, String> {
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let server = Arc::clone(&server);
-        thread::spawn(move || {
+        let connection = run::roomy_thread().spawn(move || {
             let _ = server.serve(stream);
         });
+        connection.expect("a thread");
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -253,7 +259,17 @@ impl Server {
     /// leaderboard, on every logical CPU.
     fn start(&self, body: &[u8]) -> Result<Value, String> {
         let options: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-        let code = options["code"].as_str().ok_or("missing script")?;
+        let entry = options["entry"].as_str().ok_or("missing script")?;
+        let sources = options["files"]
+            .as_array()
+            .ok_or("missing script")?
+            .iter()
+            .map(|file| {
+                let text = |key: &str| file[key].as_str().map(str::to_owned);
+                Some((text("name")?, text("code")?))
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("invalid script")?;
         let (leaderboard, mining) = self
             .leaderboards
             .iter()
@@ -278,21 +294,30 @@ impl Server {
                 seed,
                 mining: *mining,
             },
-            ENTRY,
-            vec![(ENTRY.to_owned(), code.to_owned())],
+            entry,
+            sources,
         )?;
-        let prepared = match run::Prepared::prepare_value(Arc::clone(&self.catalogue), &request)? {
-            run::Preparation::Ready(prepared) => prepared,
-            run::Preparation::ParseError(report) => {
-                return Ok(json!({"parse_error": describe(&report)}));
-            }
-        };
+        let mut prepared =
+            match run::Prepared::prepare_value(Arc::clone(&self.catalogue), &request)? {
+                run::Preparation::Ready(prepared) => prepared,
+                run::Preparation::ParseError(report) => {
+                    return Ok(json!({"parse_error": describe(&report, entry)}));
+                }
+            };
+        let stop = Arc::new(AtomicBool::new(false));
+        prepared.set_patience(run::Patience {
+            stop: Arc::clone(&stop),
+            time_ns: i64::MAX,
+            lines: MOST_LINES,
+            reported: MAX_LINES + 1,
+        });
         let workers = run::worker_count(usize::MAX, count);
         let job = Arc::new(Job {
+            entry: entry.to_owned(),
             total: count,
             began: Instant::now(),
-            rows: Mutex::new(Vec::with_capacity(count as usize)),
-            stop: AtomicBool::new(false),
+            rows: Mutex::new(vec![]),
+            stop,
             finished: Mutex::new(None),
         });
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -311,7 +336,7 @@ impl Server {
             runs.insert(id, Arc::clone(&job));
         }
         let worker_job = Arc::clone(&job);
-        thread::spawn(move || {
+        let work = run::roomy_thread().spawn(move || {
             let job = worker_job;
             run::run_seeds(
                 &prepared,
@@ -320,15 +345,31 @@ impl Server {
                 workers,
                 entropy,
                 &job.stop,
+                |ending| {
+                    let stopped =
+                        ending.status == "simulation_limit" && job.stop.load(Ordering::Relaxed);
+                    (!stopped).then(|| {
+                        // One seed's output is enough to see what a script prints.
+                        let first = ending.seed == prepared.seed();
+                        Row::new(ending, &job.entry, first)
+                    })
+                },
                 |seed, row| {
                     let row = row.unwrap_or_else(|error| {
-                        json!({"seed": seed, "status": "engine_error", "error": {"key": error}})
+                        let row = json!({"status": "engine_error", "error": {"key": error}});
+                        Some(Row {
+                            seed,
+                            ns: None,
+                            reason: Some(describe(&row, &job.entry).into()),
+                            output: None,
+                        })
                     });
-                    job.rows.lock().unwrap().push(compact(&row));
+                    job.rows.lock().unwrap().extend(row);
                 },
             );
             *job.finished.lock().unwrap() = Some(job.began.elapsed().as_secs_f64());
         });
+        work.expect("a thread");
         Ok(json!({"id": id, "count": count}))
     }
 
@@ -340,6 +381,7 @@ impl Server {
         let finished = *job.finished.lock().unwrap();
         let rows = job.rows.lock().unwrap();
         let fresh = rows.get(since.min(rows.len())..).unwrap_or_default();
+        let fresh: Vec<_> = fresh.iter().map(Row::json).collect();
         Ok(json!({
             "finished": finished.is_some(),
             "done": rows.len(),
@@ -350,28 +392,59 @@ impl Server {
     }
 }
 
-/// One seed's result as the page needs it: its simulated time when it met the
-/// goal, otherwise why it failed.
-fn compact(row: &Value) -> Value {
-    let passed = run::passed(row, true);
-    json!({
-        "seed": row["seed"],
-        "ns": if passed { row["simulated_ns"].clone() } else { Value::Null },
-        "reason": if passed { Value::Null } else { Value::from(describe(row)) },
-    })
+/// One seed's result as the page needs it.
+struct Row {
+    seed: i32,
+    /// Its simulated time when it met the goal, otherwise why it failed.
+    ns: Option<i64>,
+    reason: Option<Box<str>>,
+    output: Option<Box<str>>,
+}
+impl Row {
+    fn new(ending: &run::Ending, entry: &str, output: bool) -> Self {
+        let passed = ending.passed(true);
+        Self {
+            seed: ending.seed,
+            ns: passed.then(|| ending.simulated_ns()),
+            reason: (!passed).then(|| describe(&ending.report(), entry).into()),
+            output: output.then(|| printed(ending.output()).into()),
+        }
+    }
+    fn json(&self) -> Value {
+        let mut row = json!({"seed": self.seed, "ns": self.ns, "reason": self.reason});
+        if let Some(output) = &self.output {
+            row["output"] = Value::from(&**output);
+        }
+        row
+    }
+}
+
+/// What a seed printed, up to a limit.
+fn printed(lines: &[Vec<u16>]) -> String {
+    let mut text = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        let line = String::from_utf16_lossy(line);
+        if index == MAX_LINES || text.len() + line.len() > MAX_OUTPUT {
+            text.push('…');
+            break;
+        }
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text
 }
 
 /// Why a seed failed or the script did not parse, in words: an error key such
 /// as `error_division_by_zero` becomes "Division by zero on line 3".
-fn describe(row: &Value) -> String {
+fn describe(row: &Value, entry: &str) -> String {
+    if row["status"] == "wall_timeout" {
+        return format!(
+            "Exceeded hard per-seed wall-clock limit ({} s)",
+            run::HARD_MAX_RUN_WALL.as_secs()
+        );
+    }
     let error = &row["error"];
     let Some(key) = error["key"].as_str() else {
-        if row["status"] == "wall_timeout" {
-            return format!(
-                "Exceeded hard per-seed wall-clock limit ({} s)",
-                run::HARD_MAX_RUN_WALL.as_secs()
-            );
-        }
         if row["status"] == "simulation_limit" {
             return "Did not reach the goal within the simulation limit".into();
         }
@@ -392,7 +465,7 @@ fn describe(row: &Value) -> String {
         .as_u64()
         .or_else(|| location["line"].as_u64());
     match (location["module"].as_str(), line) {
-        (Some(module), Some(line)) if module != ENTRY => {
+        (Some(module), Some(line)) if module != entry => {
             format!("{text} ({module}.py, line {line})")
         }
         (_, Some(line)) => format!("{text} on line {line}"),
@@ -493,7 +566,7 @@ fn decode(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, integer};
+    use super::{MAX_LINES, decode, integer, printed};
     use serde_json::json;
 
     #[test]
@@ -502,6 +575,21 @@ mod tests {
         assert_eq!(decode("a+b%"), "a b%");
         assert_eq!(decode("%zz"), "%zz");
         assert_eq!(decode("%E2%9C%93"), "\u{2713}");
+    }
+
+    #[test]
+    fn shortens_long_output() {
+        let lines = |lines: &[&str]| -> Vec<Vec<u16>> {
+            lines
+                .iter()
+                .map(|line| line.encode_utf16().collect())
+                .collect()
+        };
+        assert_eq!(printed(&lines(&["a", "b"])), "a\nb\n");
+        assert_eq!(printed(&[]), "");
+        let long = printed(&lines(&["a"; MAX_LINES + 1]));
+        assert_eq!(long.lines().count(), MAX_LINES + 1);
+        assert!(long.ends_with('…'));
     }
 
     #[test]

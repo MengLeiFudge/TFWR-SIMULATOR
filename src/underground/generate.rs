@@ -52,13 +52,7 @@ impl Generator<'_> {
         index: i32,
     ) -> Result<Chunk> {
         let mut chunk = Chunk::new(index, terrain.size);
-        let materials = self
-            .catalogue
-            .grounds
-            .iter()
-            .map(|(name, def)| (name.clone(), Ground::new(def)))
-            .collect::<BTreeMap<_, _>>();
-        let dirt = Ground::named(self.catalogue, "dirt")?;
+        let dirt = Ground::named(self.catalogue, Name::DIRT)?;
         if self.unlocks.installed_dlcs() & 1 == 0 {
             chunk.tiles.fill(dirt);
             chunk.initialize_presence(true);
@@ -104,12 +98,13 @@ impl Generator<'_> {
             };
             let pyramid_jump = self.settings.forced_features.iter().any(|name| {
                 self.catalogue.features.iter().any(|f| {
-                    (&f.name == name || &f.record.id == name) && f.kind.ends_with("PyramidFeature")
+                    (&f.name == name || f.record.id() == name) && f.kind.ends_with("PyramidFeature")
                 })
             });
             let mut pretend_depth = None;
             for (position, feature) in self.catalogue.features.iter().enumerate() {
-                let chosen = selected.is_some_and(|s| s == feature.name || s == feature.record.id);
+                let chosen =
+                    selected.is_some_and(|s| s == feature.name || s == feature.record.id());
                 if !feature.enabled
                     || (!feature.loop_unlock.is_empty()
                         && if board {
@@ -187,7 +182,7 @@ impl Generator<'_> {
                         .settings
                         .forced_features
                         .iter()
-                        .any(|n| n == &feature.name || n == &feature.record.id);
+                        .any(|n| n == &feature.name || n == feature.record.id());
                 if !forced && probability < chunk.random.as_mut().unwrap().next_double() {
                     continue;
                 }
@@ -195,7 +190,6 @@ impl Generator<'_> {
                     MonoRandom::new(seed.wrapping_add((position as i32 + 2).wrapping_mul(1000)));
                 let mut ctx = Context {
                     catalogue: self.catalogue,
-                    materials: &materials,
                     unlocks: self.unlocks,
                     math: self.math,
                     noise: self.noise,
@@ -227,8 +221,8 @@ impl Generator<'_> {
             }
         }
         for tile in &mut chunk.tiles {
-            if tile.definition.is_none() {
-                *tile = dirt.clone();
+            if tile.name == Name::NONE {
+                *tile = dirt;
             }
         }
         chunk.initialize_presence(true);

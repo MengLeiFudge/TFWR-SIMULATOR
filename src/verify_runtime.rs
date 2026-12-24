@@ -27,7 +27,7 @@ pub fn snapshot(execution: &Execution) -> Result<Json, String> {
         };
         let globals = execution.vm.scopes[state.active.globals as usize].fields;
         let mut variables = BTreeMap::new();
-        for binding in &execution.vm.heap.store(globals).fields {
+        for binding in execution.vm.heap.store(globals).fields() {
             variables.insert(
                 execution.vm.heap.symbol_name(binding.symbol).to_owned(),
                 json!([
@@ -41,8 +41,10 @@ pub fn snapshot(execution: &Execution) -> Result<Json, String> {
             );
         }
         let current = state.active.current.map(|location| {
-            let node = &execution.vm.codes[location.module as usize].program.nodes[location.node];
-            json!([ast_trace::details(&node.form).0, node.start, node.end])
+            let program = &execution.vm.codes[location.module as usize].program;
+            let node = &program.nodes[location.node];
+            let (kind, _) = ast_trace::details(program, &node.form);
+            json!([kind, node.start, node.end])
         });
         states.push(json!({"id":state.drone_id,"ops":bits(state.op_count),"start":bits(state.start_ops),"last_consumed":bits(state.last_consumed),
             "awaited":state.awaited.map_or(-1,|id|id as i32),"value":execution.vm.heap.graph_shape(state.active.value).map_err(|error|format!("snapshot return: {error:?}"))?,
@@ -120,10 +122,10 @@ pub fn construct(
     let mut items = vec![0.; catalogue.items.len()];
     for (name, value) in fixture["items"].as_object().ok_or("missing items")? {
         let value = if let Some(text) = value.as_str() {
-            f64::from_bits(
+            crate::value::Value::canonical(f64::from_bits(
                 u64::from_str_radix(text.strip_prefix("$f64:").unwrap_or(text), 16)
                     .map_err(|error| error.to_string())?,
-            )
+            ))
         } else {
             value.as_f64().ok_or("invalid item amount")?
         };

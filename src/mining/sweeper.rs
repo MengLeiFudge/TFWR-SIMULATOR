@@ -1,11 +1,66 @@
 use super::*;
-use crate::fxhash::FxHashMap;
 use crate::{
     numeric::Duration,
     stock::Stock,
     surface::{Event as WorldEvent, World},
 };
-use std::collections::VecDeque;
+
+/// The blocks that an explosion reaches, in the order in which it does.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Blast {
+    /// Each block with the energy that arrived at it so far.
+    reached: Vec<(Point, f32)>,
+    /// One more than a block's number in `reached` by depth and column, or 0.
+    /// Zero between explosions.
+    numbers: Vec<Vec<u32>>,
+}
+impl Blast {
+    fn begin(&mut self, p: Point, energy: f32, size: Size) {
+        self.reached.push((p, energy));
+        if p.z >= 0 && size.contains(p.column()) {
+            *self.number(p, size) = 1;
+        }
+    }
+    #[inline(always)]
+    fn number(&mut self, p: Point, size: Size) -> &mut u32 {
+        let depth = p.z as usize;
+        if self.numbers.len() <= depth {
+            self.numbers.resize_with(depth + 1, Vec::new);
+        }
+        let layer = &mut self.numbers[depth];
+        let columns = (size.width * size.height) as usize;
+        if layer.len() < columns {
+            layer.resize(columns, 0);
+        }
+        &mut layer[size.index(p.column())]
+    }
+    /// Energy arrives at a block of the farm. One that the explosion has been
+    /// at takes no more.
+    #[inline]
+    fn heat(&mut self, p: Point, size: Size, energy: f32) {
+        let count = self.reached.len() as u32;
+        let number = self.number(p, size);
+        if *number == 0 {
+            *number = count + 1;
+            self.reached.push((p, energy));
+        } else {
+            let index = *number as usize - 1;
+            let amount = &mut self.reached[index].1;
+            if !amount.is_nan() {
+                *amount = (*amount as f64 + energy as f64) as f32;
+            }
+        }
+    }
+    fn end(&mut self, size: Size) {
+        let mut reached = std::mem::take(&mut self.reached);
+        for (p, _) in reached.drain(..) {
+            if p.z >= 0 && size.contains(p.column()) {
+                *self.number(p, size) = 0;
+            }
+        }
+        self.reached = reached;
+    }
+}
 impl World {
     pub fn mining_explosion_energy(&self) -> Result<f32> {
         let factor = self.math.pow_single(
@@ -21,16 +76,29 @@ impl World {
         spread: f32,
         collect: bool,
     ) -> Result<()> {
+        let mut blast = std::mem::take(&mut self.mining.blast);
+        let result = self.explode_blocks(p, energy, spread, collect, &mut blast);
+        blast.end(self.size);
+        self.mining.blast = blast;
+        result
+    }
+    fn explode_blocks(
+        &mut self,
+        p: Point,
+        energy: f32,
+        spread: f32,
+        collect: bool,
+        blast: &mut Blast,
+    ) -> Result<()> {
         let drops = collect.then(|| Stock::empty(self.stock.items.len()));
         let mut clear = vec![];
-        let mut amounts = FxHashMap::with_capacity_and_hasher(256, Default::default());
-        amounts.insert(p, energy);
-        let mut queue = VecDeque::with_capacity(128);
-        queue.push_back(p);
+        blast.begin(p, energy, self.size);
         let mut ensured_chunk = i32::MIN;
-        while let Some(point) = queue.pop_front() {
-            let value = amounts[&point];
-            amounts.insert(point, f32::NAN);
+        let mut next = 0;
+        while let Some((point, amount)) = blast.reached.get_mut(next) {
+            next += 1;
+            let point = *point;
+            let value = std::mem::replace(amount, f32::NAN);
             let cidx = point.z.div_euclid(16);
             if cidx != ensured_chunk {
                 self.ensure_mining_chunk(point.z)?;
@@ -42,7 +110,7 @@ impl World {
                 (
                     ground.hardness,
                     is_mine(ground),
-                    ground.is("soot"),
+                    ground.is(Name::SOOT),
                     chunk.present(point, self.size),
                 )
             };
@@ -76,13 +144,7 @@ impl World {
             {
                 let neighbor = point.offset(d);
                 if self.size.contains(neighbor.column()) && neighbor.z >= 0 {
-                    let amount = amounts.entry(neighbor).or_insert_with(|| {
-                        queue.push_back(neighbor);
-                        0.0
-                    });
-                    if !amount.is_nan() {
-                        *amount = (*amount as f64 + shared as f64) as f32;
-                    }
+                    blast.heat(neighbor, self.size, shared);
                 }
             }
         }
@@ -108,10 +170,9 @@ impl World {
         Ok(())
     }
     fn mining_ground_drop(&self, ground: &Ground) -> Result<Option<(usize, f64)>> {
-        let definition = ground
-            .definition
-            .as_deref()
-            .and_then(|n| self.catalogue.grounds.get(n))
+        let definition = self
+            .catalogue
+            .ground(ground.name)
             .ok_or_else(|| Error("NullReferenceException".into()))?;
         let Some(id) = (if matches!(
             ground.variant,
@@ -142,7 +203,7 @@ impl World {
         self.ensure_mining_chunk(point.z)?;
         let (is_soot, is_dynamite) = {
             let ground = self.underground.at(point);
-            (ground.is("soot"), ground.is("dynamite"))
+            (ground.is(Name::SOOT), ground.is(Name::DYNAMITE))
         };
         if is_soot {
             if self.mining.sweeper.strata.contains_key(&(point.z - 1)) {
@@ -187,7 +248,7 @@ impl World {
             } else {
                 visited_set.as_mut().unwrap().insert(point);
             }
-            let mut queue = PosQueue::new();
+            let mut queue = Queue::new();
             for neighbor in neighbors8(p) {
                 if size.contains(neighbor) {
                     queue.push(neighbor);
@@ -209,7 +270,7 @@ impl World {
                 let Some(ground) = self.underground.existing(candidate) else {
                     continue;
                 };
-                if !ground.is("dynamite") {
+                if !ground.is(Name::DYNAMITE) {
                     continue;
                 }
                 let mined = is_mine(ground);
@@ -270,14 +331,14 @@ impl World {
                 .as_ref()
                 .unwrap()
                 .at(below, size)
-                .is("soot")
+                .is(Name::SOOT)
             {
                 return Ok(0);
             }
             for neighbor in neighbors8(p.column()).filter(|n| size.contains(*n)) {
                 let above = Point::new(neighbor.x, neighbor.y, p.z);
                 let chunk_z = self.underground.chunks[cz].as_ref().unwrap();
-                let is_dyn = chunk_z.at(above, size).is("dynamite");
+                let is_dyn = chunk_z.at(above, size).is(Name::DYNAMITE);
                 let present = chunk_z.present(above, size);
                 let hidden = is_dyn && present;
                 unrevealed |= hidden;
@@ -289,7 +350,7 @@ impl World {
                     .as_ref()
                     .unwrap()
                     .at(target, size)
-                    .is("soot")
+                    .is(Name::SOOT)
                 {
                     continue;
                 }
@@ -297,7 +358,7 @@ impl World {
                     let chunk_z = self.underground.chunks[cz].as_ref().unwrap();
                     neighbors8(neighbor).filter(|n| size.contains(*n)).any(|n| {
                         let pt = Point::new(n.x, n.y, above.z);
-                        chunk_z.present(pt, size) && chunk_z.at(pt, size).is("dynamite")
+                        chunk_z.present(pt, size) && chunk_z.at(pt, size).is(Name::DYNAMITE)
                     })
                 };
                 let variant = Variant::Soot(if any_hidden { 1 } else { 0 });
@@ -311,6 +372,7 @@ impl World {
                 }
             }
             count = strata_map[size.index(p.column())];
+            self.underground.varied = true;
             let chunk_below = self.underground.chunks[cb].as_mut().unwrap();
             chunk_below
                 .at_mut(below, size)
@@ -359,10 +421,11 @@ impl World {
                 for y in 0..self.size.height {
                     self.clear_mining_with_caveins(Position::new(x, y), p.z + 1)?;
                     let below = Point::new(x, y, p.z + 1);
-                    if self.mining_ground(below)?.is("soot") {
+                    if self.mining_ground(below)?.is(Name::SOOT) {
                         self.underground
                             .at_mut_existing(below)
                             .set_variant(Variant::Soot(0));
+                        self.underground.varied = true;
                         self.underground.mark_changed(below.column());
                     }
                 }
@@ -381,24 +444,18 @@ impl World {
     pub(crate) fn check_mining_mines(&mut self) -> Result<()> {
         let depths = self.mining.sweeper.keys().collect::<Vec<_>>();
         for depth in depths {
-            let map = self.mining.sweeper.strata[&depth].neighbors.clone();
-            for (i, &count) in map.iter().enumerate() {
-                if count >= 0 {
-                    continue;
-                }
-                let point = Point::new(
-                    i as i32 % self.size.width,
-                    i as i32 / self.size.width,
-                    depth,
-                );
-                if !self
-                    .underground
-                    .existing(point)
-                    .is_some_and(|g| g.is("dynamite") && g.variant == Variant::Original)
-                {
-                    self.score_mining_sweeper(point, true)?;
-                    break;
-                }
+            let mines = self.mining.sweeper.strata[&depth].mines.iter();
+            let gone = mines
+                .map(|&column| {
+                    let Position { x, y } = self.size.position(column);
+                    Point::new(x, y, depth)
+                })
+                .find(|&point| {
+                    let ground = self.underground.existing(point);
+                    !ground.is_some_and(|g| g.is(Name::DYNAMITE) && g.variant == Variant::Original)
+                });
+            if let Some(point) = gone {
+                self.score_mining_sweeper(point, true)?;
             }
         }
         if !self.mining.sweeper.strata.is_empty() {

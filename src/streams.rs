@@ -34,6 +34,8 @@ pub enum EntropyKind {
 }
 /// Native entropy is generated in blocks this large (whole 64-byte blocks).
 const NATIVE_POOL_BYTES: usize = 4096;
+/// Bytes that a seeded surrogate draws ahead for short requests.
+const SEEDED_POOL_BYTES: usize = 1024;
 
 /// Generator for native entropy: one OS read keys a ChaCha8 keystream, so
 /// blocks need no system call and no kernel copy. The cipher picks its AVX2
@@ -63,7 +65,13 @@ enum EntropyState {
         position: usize,
         generator: Option<Box<NativeGenerator>>,
     },
-    Seeded(Box<MonoRandom>),
+    /// Every byte is a draw of its own, so many are made at once for short
+    /// requests, such as 16-byte seeds.
+    Seeded {
+        random: Box<MonoRandom>,
+        pool: Vec<u8>,
+        position: usize,
+    },
     Replay {
         bytes: Vec<u8>,
         position: usize,
@@ -128,7 +136,11 @@ impl Entropy {
     pub fn seeded(seed: i32) -> Self {
         Self::new(
             EntropyKind::SeededSurrogate { seed },
-            EntropyState::Seeded(Box::new(MonoRandom::new(seed))),
+            EntropyState::Seeded {
+                random: Box::new(MonoRandom::new(seed)),
+                pool: vec![],
+                position: 0,
+            },
         )
     }
     pub fn replay(bytes: Vec<u8>) -> Self {
@@ -172,7 +184,24 @@ impl Entropy {
                     *position = tail.len();
                 }
             }
-            EntropyState::Seeded(random) => random.fill_bytes(output),
+            EntropyState::Seeded {
+                random,
+                pool,
+                position,
+            } => {
+                let take = output.len().min(pool.len() - *position);
+                let (head, rest) = output.split_at_mut(take);
+                head.copy_from_slice(&pool[*position..*position + take]);
+                *position += take;
+                if rest.len() >= SEEDED_POOL_BYTES {
+                    random.fill_bytes(rest);
+                } else if !rest.is_empty() {
+                    pool.resize(SEEDED_POOL_BYTES, 0);
+                    random.fill_bytes(pool);
+                    rest.copy_from_slice(&pool[..rest.len()]);
+                    *position = rest.len();
+                }
+            }
             EntropyState::Replay { bytes, position } => {
                 let end = position
                     .checked_add(output.len())
@@ -236,32 +265,18 @@ impl BufferedCrypto {
             entropy,
         })
     }
-    #[inline]
-    fn mix_state(state: &mut u64) -> u64 {
-        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut value = *state;
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        value ^ (value >> 31)
-    }
     pub fn salt_bytes(&mut self, bytes: &mut [u8]) {
         Self::salt_bytes_with(&mut self.salt_state, bytes);
     }
     fn salt_bytes_with(salt_state: &mut u64, bytes: &mut [u8]) {
         let (chunks, tail) = bytes.as_chunks_mut::<8>();
-        let mut state = *salt_state;
-        for chunk in chunks {
-            let mask = Self::mix_state(&mut state);
-            let word = u64::from_le_bytes(*chunk) ^ mask;
-            *chunk = word.to_le_bytes();
-        }
+        crate::simd::mix_words(salt_state, chunks);
         if !tail.is_empty() {
-            let mask = Self::mix_state(&mut state).to_le_bytes();
+            let mask = crate::simd::mix(salt_state).to_le_bytes();
             for (index, byte) in tail.iter_mut().enumerate() {
                 *byte ^= mask[index];
             }
         }
-        *salt_state = state;
     }
     #[inline]
     pub fn next_i32_x4(&mut self) -> Result<[i32; 4]> {
@@ -307,6 +322,43 @@ impl BufferedCrypto {
     pub fn next_double(&mut self) -> Result<f64> {
         Ok(self.next_i32()? as f64 * (1.0 / i32::MAX as f64))
     }
+    /// The bytes of the current refill, and those not drawn yet.
+    #[inline]
+    pub(crate) fn buffer(&self) -> &[u8] {
+        &self.buffer
+    }
+    #[inline]
+    pub(crate) fn buffered(&self) -> &[u8] {
+        &self.buffer[self.position..]
+    }
+    /// Draws `bytes` of the buffered ones.
+    #[inline]
+    pub(crate) fn consume(&mut self, bytes: usize) {
+        debug_assert!(bytes.is_multiple_of(4) && self.position + bytes <= self.buffer.len());
+        self.position += bytes;
+    }
+    /// Tells refills of this stream apart.
+    #[inline]
+    pub(crate) fn refill_id(&self) -> u64 {
+        self.salt_state
+    }
+    /// The draw behind `next_i32`.
+    #[inline]
+    pub(crate) fn next_word(&mut self) -> Result<u32> {
+        if self.position >= self.buffer.len() {
+            self.refill()?;
+        }
+        let word: &[u8; 4] = self.buffer[self.position..][..4].try_into().unwrap();
+        self.position += 4;
+        Ok(u32::from_le_bytes(*word))
+    }
+    /// What `next_double` makes of a word.
+    #[inline(always)]
+    pub(crate) fn double_of(word: u32) -> f64 {
+        let value = (word & 0x7fff_ffff) as i32;
+        let value = value - i32::from(value == i32::MAX);
+        value as f64 * (1.0 / i32::MAX as f64)
+    }
     /// Advance by `count` `next_i32` draws without returning them.
     pub fn skip_draws(&mut self, mut count: usize) -> Result<()> {
         while count > 0 {
@@ -340,6 +392,17 @@ impl BufferedCrypto {
             limit += 1;
         }
         limit
+    }
+    /// Which of the next draws are less than `limit`, a bit for each, and how
+    /// many draws that is: some, but no more than `count`. Draws none.
+    #[inline]
+    fn next_below(&mut self, count: usize, limit: i32) -> Result<(u64, usize)> {
+        if self.position >= self.buffer.len() {
+            self.refill()?;
+        }
+        let words = self.buffered().as_chunks::<4>().0;
+        let count = count.min(words.len()).min(64);
+        Ok((crate::simd::below(&words[..count], limit), count))
     }
     /// `RandomStream::first_below_limit` for this stream.
     #[inline]
@@ -481,6 +544,31 @@ impl RandomStream {
     pub fn limit_below(threshold: f64) -> i32 {
         BufferedCrypto::limit_below(threshold)
     }
+    /// Which of the next draws are less than `limit`, a bit for each, and how
+    /// many draws that is: some, but no more than `count`. Draws none. A
+    /// seeded stream says nothing.
+    #[inline]
+    pub(crate) fn next_below(&mut self, count: usize, limit: i32) -> Result<Option<(u64, usize)>> {
+        match self {
+            Self::Seeded(_) => Ok(None),
+            Self::Crypto(random) => random.next_below(count, limit).map(Some),
+        }
+    }
+    /// Draws what `next_below` told of.
+    #[inline]
+    pub(crate) fn consume(&mut self, draws: usize) {
+        if let Self::Crypto(random) = self {
+            random.consume(4 * draws);
+        }
+    }
+    /// Changes with every draw from a stream that is not seeded.
+    #[inline]
+    pub(crate) fn place(&self) -> (u64, usize) {
+        match self {
+            Self::Seeded(_) => (0, 0),
+            Self::Crypto(random) => (random.refill_id(), random.buffered().len()),
+        }
+    }
     /// Draws up to `count` values and stops after the first `< limit`.
     #[inline]
     pub fn first_below_limit(&mut self, count: usize, limit: i32) -> Result<Option<usize>> {
@@ -495,6 +583,31 @@ impl RandomStream {
             }
             Self::Crypto(random) => random.first_below_limit(count, limit),
         }
+    }
+    /// Draws `count` values and tells which of them are `< limit`.
+    pub(crate) fn each_below_limit(
+        &mut self,
+        count: usize,
+        limit: i32,
+        mut each: impl FnMut(usize),
+    ) -> Result<()> {
+        let mut drawn = 0;
+        while drawn < count {
+            if let Some((mut low, some)) = self.next_below(count - drawn, limit)? {
+                while low != 0 {
+                    each(drawn + low.trailing_zeros() as usize);
+                    low &= low - 1;
+                }
+                self.consume(some);
+                drawn += some;
+            } else if let Some(skipped) = self.first_below_limit(count - drawn, limit)? {
+                each(drawn + skipped);
+                drawn += skipped + 1;
+            } else {
+                break;
+            }
+        }
+        Ok(())
     }
     /// Draws up to `count` doubles and stops after the first below
     /// `threshold`, returning its index: the same draws as calling
@@ -529,7 +642,7 @@ impl RandomStream {
     }
 }
 
-fn hash_seed(bytes: &[u8; 16]) -> i32 {
+pub(crate) fn hash_seed(bytes: &[u8; 16]) -> i32 {
     let hash = Sha256::digest(bytes);
     i32::from_le_bytes(hash[..4].try_into().expect("SHA-256 output prefix")) & i32::MAX
 }
@@ -707,6 +820,20 @@ mod tests {
         assert_ne!(a, b);
     }
     #[test]
+    fn seeded_entropy_draws_the_same_bytes_whatever_is_requested() {
+        let entropy = Entropy::seeded(77);
+        let mut random = MonoRandom::new(77);
+        for length in [
+            16, 1, 0, 1023, 16, 4096, 7, 1024, 1016, 1025, 16, 3000, 2, 8,
+        ] {
+            let mut actual = vec![0; length];
+            entropy.fill(&mut actual).unwrap();
+            let expected: Vec<u8> = (0..length).map(|_| random.next_i32() as u8).collect();
+            assert_eq!(actual, expected, "{length}");
+        }
+        assert_eq!(entropy.counters().unwrap().1, 14);
+    }
+    #[test]
     fn failed_replay_refill_does_not_advance_stream_or_entropy() {
         let entropy = Entropy::replay(vec![1, 2, 3, 4, 5, 6, 7]);
         let mut stream = BufferedCrypto::new(11, 8, 1, entropy.clone()).unwrap();
@@ -733,6 +860,28 @@ mod tests {
             for (count, threshold) in [(1000, 0.1), (3, 0.01), (50, 0.5), (0, 0.9), (400, 0.0)] {
                 let found = fast.first_below(count, threshold).unwrap();
                 let expected = (0..count).find(|_| slow.next_double().unwrap() < threshold);
+                assert_eq!(found, expected);
+                assert_eq!(fast.next_i32().unwrap(), slow.next_i32().unwrap());
+            }
+        }
+    }
+    #[test]
+    fn each_low_draw_is_found() {
+        let streams = || {
+            [
+                RandomStream::Seeded(MonoRandom::new(7)),
+                RandomStream::Crypto(BufferedCrypto::new(11, 200, 1, Entropy::seeded(5)).unwrap()),
+            ]
+        };
+        for (mut fast, mut slow) in streams().into_iter().zip(streams()) {
+            for (count, most) in [(1000, 0.1), (3, 0.01), (64, 0.5), (0, 0.9), (4000, 0.002)] {
+                let limit = RandomStream::limit_below(f64::next_up(most));
+                let mut found = vec![];
+                fast.each_below_limit(count, limit, |draw| found.push(draw))
+                    .unwrap();
+                let expected: Vec<_> = (0..count)
+                    .filter(|_| slow.next_double().unwrap() <= most)
+                    .collect();
                 assert_eq!(found, expected);
                 assert_eq!(fast.next_i32().unwrap(), slow.next_i32().unwrap());
             }

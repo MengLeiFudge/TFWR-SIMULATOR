@@ -61,6 +61,7 @@ impl World {
             height += if i == 0 { step } else { step.max(3) };
             *flower = height;
         }
+        self.obstructed = true;
         if let Some(entity) = self.entity_mut(id) {
             entity.kind = Kind::Bamboo {
                 flowers,
@@ -74,11 +75,11 @@ impl World {
         let Some(entity) = self.entity(id) else {
             return Ok(());
         };
-        if matches!(entity.kind, Kind::Rice) && self.at(entity.position).ground == "clay" {
+        if matches!(entity.kind, Kind::Rice) && self.at(entity.position).ground == Name::CLAY {
             let (position, depth) = (entity.position, entity.depth);
             self.set_mining_ground(
                 Point::new(position.x, position.y, depth),
-                "rice_terrace",
+                Name::RICE_TERRACE,
                 None,
             )?;
         }
@@ -92,14 +93,14 @@ impl World {
         match kind {
             Kind::Rice => self.set_mining_ground(
                 Point::new(position.x, position.y, self.at(position).depth),
-                "dry_rice_terrace",
+                Name::DRY_RICE_TERRACE,
                 None,
             )?,
             Kind::Bamboo { .. } => self.grow_mining_bamboo(id, None)?,
             Kind::Dynamite => {
                 let depth = self.at(position).depth;
                 let ground = self.mining_ground(Point::new(position.x, position.y, depth))?;
-                if ground.is("soot") {
+                if ground.is(Name::SOOT) {
                     self.score_mining_sweeper(Point::new(position.x, position.y, depth - 1), true)?;
                 }
             }
@@ -151,12 +152,14 @@ impl World {
         if immediate {
             self.fully_grown(id)?;
         } else {
+            self.growth_changed(id);
             self.record_entity_timer_scheduled(id);
         }
         Ok(())
     }
     pub fn mining_bamboo_enter(&mut self, p: Position, height: i32) -> Result<()> {
         if let Some(id) = self.at(p).entity
+            && !Self::is_field(id)
             && matches!(self.entity(id).map(|e| &e.kind), Some(Kind::Bamboo { .. }))
         {
             self.cut_mining_bamboo(id, height, true)?;
@@ -165,6 +168,7 @@ impl World {
     }
     pub fn mining_bamboo_leave(&mut self, drone: usize, p: Position) -> Result<()> {
         if let Some(id) = self.at(p).entity
+            && !Self::is_field(id)
             && let Some(entity) = self.entity(id)
             && matches!(entity.kind, Kind::Bamboo { .. })
             && entity

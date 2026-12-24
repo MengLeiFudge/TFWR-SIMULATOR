@@ -33,6 +33,10 @@ struct ScopeGraph<'a> {
 }
 impl ScopeGraph<'_> {
     fn push_code_values(&mut self, id: u32, out: &mut Vec<Value>) -> Result<()> {
+        // The fast engine keeps no code instances.
+        if self.codes.is_empty() {
+            return Ok(());
+        }
         let code = self
             .codes
             .get(id as usize)
@@ -112,7 +116,60 @@ impl ScopeRoots for ScopeGraph<'_> {
     }
 }
 
+/// A module-level name a function can read, and the position its binding last
+/// had in a namespace.
+pub(super) struct Use {
+    pub symbol: u32,
+    pub hint: std::cell::Cell<u32>,
+}
+/// What code can read of the modules it belongs to: enough to leave the rest
+/// out of a drone's copy.
+#[derive(Default)]
+pub(super) struct Uses {
+    /// By function number.
+    pub functions: Vec<Rc<[Use]>>,
+    /// By symbol: whether code reads an attribute of that name.
+    pub members: Vec<bool>,
+    /// The names functions read, those of one function together.
+    pub order: Vec<u32>,
+}
+/// Stores with parts still to copy.
+enum Rest {
+    Function(usize, u32, u32),
+    Module(StoreId, StoreId),
+}
+
+/// What a drone that ended leaves to the next one that is spawned alike: its
+/// copy of the spawner's namespace, with copies of the functions in it. Such
+/// copies are most of the work of spawning.
+pub(super) struct Estate {
+    /// The number of the spawned function, the scope it was copied from, and
+    /// how many names that had. Only `spawner`'s drone has that scope.
+    entry: u32,
+    source: u32,
+    names: usize,
+    pub spawner: u32,
+    scope: u32,
+    /// Functions of the source by position, and their copies.
+    functions: Vec<(u32, Value, Value)>,
+    /// Positions of all else that the code reads.
+    others: Vec<u32>,
+}
+impl Estate {
+    pub fn roots(&self, values: &mut Vec<Value>, scopes: &mut Vec<u32>) {
+        for &(_, function, copy) in &self.functions {
+            values.extend([function, copy]);
+        }
+        scopes.extend([self.source, self.scope]);
+    }
+}
+
 struct ScopeCopies<'a> {
+    uses: Option<&'a Uses>,
+    rest: Vec<Rest>,
+    /// Positions of the names that the copied code reads.
+    read: Vec<u32>,
+
     scopes: &'a mut Vec<Scope>,
     free: &'a mut Vec<u32>,
     codes: &'a mut Vec<Code>,
@@ -148,6 +205,9 @@ impl ScopeCloner for ScopeCopies<'_> {
         let Implementation::Script { module, node } = implementation else {
             return Ok(implementation);
         };
+        if self.codes.is_empty() {
+            return Ok(implementation);
+        }
         let target = if self.last_code.0 == module {
             self.last_code.1
         } else if let Some(target) = self.code_copies.get(&module) {
@@ -164,6 +224,18 @@ impl ScopeCloner for ScopeCopies<'_> {
             module: target,
             node,
         })
+    }
+    #[inline]
+    fn slices(&self) -> bool {
+        self.uses.is_some()
+    }
+    fn copied_function(&mut self, function: usize, source: u32, scope: u32) {
+        if self.uses.is_some() {
+            self.rest.push(Rest::Function(function, source, scope));
+        }
+    }
+    fn copied_module(&mut self, source: StoreId, store: StoreId) {
+        self.rest.push(Rest::Module(source, store));
     }
     fn copy_scope(&mut self, id: u32, heap: &mut Heap, copies: &mut CloneMap) -> Result<u32> {
         if self.last_scope.0 == id {
@@ -215,10 +287,58 @@ impl ScopeCloner for ScopeCopies<'_> {
                 });
             }
             self.scopes[target as usize].locals = locals;
+        } else if self.uses.is_some() {
+            heap.outline(source_fields, fields)?;
         } else {
             heap.copy_bindings_with(source_fields, fields, copies, self)?;
         }
         Ok(target)
+    }
+}
+impl ScopeCopies<'_> {
+    /// Copies what the copied functions and modules can still reach.
+    fn finish(&mut self, heap: &mut Heap, copies: &mut CloneMap) -> Result<()> {
+        let Some(uses) = self.uses else {
+            return Ok(());
+        };
+        while let Some(rest) = self.rest.pop() {
+            match rest {
+                Rest::Function(function, source, scope) => {
+                    let (source, target) = (self.fields(source), self.fields(scope));
+                    let names = uses
+                        .functions
+                        .get(function)
+                        .ok_or_else(|| ValueError::new("unknown function"))?;
+                    for name in &**names {
+                        let hint = name.hint.get() as usize;
+                        if let Some(position) = heap.store_position(source, name.symbol, hint) {
+                            name.hint.set(position as u32);
+                            self.read.push(position as u32);
+                            heap.copy_field(source, target, position, copies, self)?;
+                        }
+                    }
+                }
+                Rest::Module(source, target) => {
+                    for position in 0..heap.store(source).values().len() {
+                        let symbol = heap.store(source).field(position).symbol as usize;
+                        if uses.members.get(symbol) == Some(&true) {
+                            heap.copy_field(source, target, position, copies, self)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    /// The namespace of the module a scope belongs to.
+    fn fields(&self, mut scope: u32) -> StoreId {
+        loop {
+            let entry = &self.scopes[scope as usize];
+            match entry.parent {
+                Some(parent) if entry.fields == NO_STORE => scope = parent,
+                _ => return entry.fields,
+            }
+        }
     }
 }
 
@@ -262,10 +382,47 @@ impl Vm {
     /// Copy a group of drone roots with one map, retaining aliases and cycles
     /// across argument, closure and module boundaries.
     pub fn copy_values(&mut self, values: &[Value]) -> Result<Vec<Value>> {
-        let copies = &mut self.clone_map;
-        copies.clear();
+        self.copy_used(values, None)
+    }
+    /// Copies a drone's result for one that waited for it. That drone may
+    /// hold parts of it already, so nothing is shared.
+    pub fn copy_result(&mut self, result: Value) -> Result<Value> {
+        self.copy_used_result(result, None)
+    }
+    pub(super) fn copy_used_result(&mut self, result: Value, uses: Option<&Uses>) -> Result<Value> {
+        self.heap.share_nothing(true);
+        let copied = self.copy_used(&[result], uses);
+        self.heap.share_nothing(false);
+        Ok(copied?[0])
+    }
+    /// `copy_values`, without what `uses` says copied code cannot read: those
+    /// names are left unassigned.
+    pub(super) fn copy_used(
+        &mut self,
+        values: &[Value],
+        uses: Option<&Uses>,
+    ) -> Result<Vec<Value>> {
+        let (mut scopes, copies, heap) = self.copying(uses);
+        let copied = values
+            .iter()
+            .map(|value| heap.deep_copy_with(*value, copies, &mut scopes))
+            .collect();
+        scopes.finish(heap, copies)?;
+        heap.copy_group();
+        copied
+    }
+    /// What copies are made with, for a new group of them.
+    fn copying<'a>(
+        &'a mut self,
+        uses: Option<&'a Uses>,
+    ) -> (ScopeCopies<'a>, &'a mut CloneMap, &'a mut Heap) {
+        self.clone_map.clear();
         self.code_copies.clear();
-        let mut scopes = ScopeCopies {
+        self.heap.copy_group();
+        let scopes = ScopeCopies {
+            uses,
+            rest: vec![],
+            read: vec![],
             scopes: &mut self.scopes,
             free: &mut self.free_scopes,
             codes: &mut self.codes,
@@ -275,10 +432,93 @@ impl Vm {
             last_code: (u32::MAX, 0),
             last_scope: (u32::MAX, 0),
         };
-        values
-            .iter()
-            .map(|value| self.heap.deep_copy_with(*value, copies, &mut scopes))
-            .collect()
+        (scopes, &mut self.clone_map, &mut self.heap)
+    }
+    /// Drops what an estate that nobody has taken over yet keeps alive apart
+    /// from its functions.
+    pub(super) fn vacate(&mut self, estate: &Estate) {
+        self.heap
+            .empty_store(self.scopes[estate.scope as usize].fields);
+    }
+    /// `copy_used` for a function to spawn and its arguments. Takes over the
+    /// estate of a drone that was spawned alike, if there is one, and returns
+    /// the new drone's.
+    pub(super) fn copy_spawned(
+        &mut self,
+        values: &[Value],
+        uses: &Uses,
+        estates: &mut Vec<Estate>,
+    ) -> Result<(Vec<Value>, Option<Estate>)> {
+        let Some(Object::Function(function)) = self.heap.get(values[0]) else {
+            return Err(ValueError::new("error_wrong_args"));
+        };
+        let Implementation::Script { node: entry, .. } = function.implementation else {
+            return Err(ValueError::new("error_wrong_args"));
+        };
+        let source = function.lexical_scope.unwrap_or(u32::MAX);
+        let fields = match self.scopes.get(source as usize) {
+            Some(scope) if scope.parent.is_none() => scope.fields,
+            _ => NO_STORE,
+        };
+        if fields == NO_STORE {
+            return Ok((self.copy_used(values, Some(uses))?, None));
+        }
+        self.heap.arrange(fields, &uses.order);
+        let names = self.heap.store(fields).len();
+        let mut estate = None;
+        let alike = |estate: &Estate| (estate.entry, estate.source) == (entry, source);
+        while estate.is_none()
+            && let Some(index) = estates.iter().position(alike)
+        {
+            // One with fewer names is of no use: they only get more.
+            estate = Some(estates.swap_remove(index)).filter(|estate| estate.names == names);
+        }
+        let (mut scopes, copies, heap) = self.copying(Some(uses));
+        if let Some(estate) = &estate {
+            let target = scopes.scopes[estate.scope as usize].fields;
+            copies.scopes.insert(source, estate.scope);
+            scopes.last_scope = (source, estate.scope);
+            heap.outline(fields, target)?;
+            heap.settle_functions(fields, target, &estate.functions, copies);
+        }
+        let mut copied = Vec::with_capacity(values.len());
+        for value in values {
+            copied.push(heap.deep_copy_with(*value, copies, &mut scopes)?);
+        }
+        if let Some(estate) = estate {
+            let target = scopes.scopes[estate.scope as usize].fields;
+            let functions = estate.functions.iter().map(|(position, ..)| *position);
+            for position in functions.chain(estate.others.iter().copied()) {
+                heap.copy_field(fields, target, position as usize, copies, &mut scopes)?;
+            }
+            scopes.finish(heap, copies)?;
+            heap.copy_group();
+            return Ok((copied, Some(estate)));
+        }
+        scopes.finish(heap, copies)?;
+        heap.copy_group();
+        // Nothing but this one scope may have been copied.
+        let Some(&scope) = copies.scopes.get(&source) else {
+            return Ok((copied, None));
+        };
+        if copies.scopes.len() != 1 || !copies.stores.is_empty() || !copies.modules.is_empty() {
+            return Ok((copied, None));
+        }
+        let mut read = std::mem::take(&mut scopes.read);
+        read.sort_unstable();
+        read.dedup();
+        let target = scopes.scopes[scope as usize].fields;
+        let (functions, others) = heap.functions_among(fields, target, scope, &read);
+        let estate = Estate {
+            entry,
+            source,
+            names,
+            spawner: self.heap.space,
+            scope,
+            functions,
+            others,
+        };
+        Ok((copied, Some(estate)))
     }
     pub fn collect<'a>(
         &mut self,
@@ -286,7 +526,6 @@ impl Vm {
         extra: &[Value],
     ) -> Result<Collection> {
         let mut values = extra.to_vec();
-        values.extend(self.builtins.iter().copied());
         for code in &self.codes {
             if code.live {
                 values.extend(
@@ -302,6 +541,17 @@ impl Vm {
         for thread in threads {
             thread.roots(&mut values, &mut roots, &mut codes);
         }
+        self.collect_roots(values, roots, vec![], codes)
+    }
+    /// Frees everything the roots do not reach.
+    pub(super) fn collect_roots(
+        &mut self,
+        mut values: Vec<Value>,
+        roots: Vec<u32>,
+        mut stores: Vec<StoreId>,
+        codes: Vec<u32>,
+    ) -> Result<Collection> {
+        values.extend(self.builtins.iter().copied());
         let mut graph = ScopeGraph {
             scopes: &self.scopes,
             codes: &self.codes,
@@ -309,7 +559,6 @@ impl Vm {
             marked_scopes: vec![0; self.scopes.len()],
             marked_value_scopes: vec![false; self.scopes.len()],
         };
-        let mut stores = vec![];
         for scope in roots {
             graph.push_scope_stores(scope, &mut stores)?;
             graph.push_scope_values(scope, &mut values)?;

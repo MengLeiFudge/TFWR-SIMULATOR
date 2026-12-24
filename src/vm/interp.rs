@@ -84,7 +84,7 @@ impl Vm {
             ($node:expr) => {
                 Location {
                     module,
-                    node: $node as usize,
+                    node: Id::from($node),
                 }
             };
         }
@@ -189,7 +189,7 @@ impl Vm {
         }
         macro_rules! call_arguments {
             ($node:expr) => {
-                let Some(Value::Bool(is_static)) = thread.stack.pop() else {
+                let Some(Is::Bool(is_static)) = thread.stack.pop().map(Value::kind) else {
                     unreachable!()
                 };
                 let value = thread.stack.pop().unwrap();
@@ -244,7 +244,7 @@ impl Vm {
                 let left = $left;
                 let right = thread.active.value;
                 // Plain numbers: the original arithmetic at one step.
-                let fast = if let (Value::Number(a), Value::Number(b)) = (left, right) {
+                let fast = if let (Is::Number(a), Is::Number(b)) = (left.kind(), right.kind()) {
                     match op {
                         Operator::Add => Some(a + b),
                         Operator::Sub => Some(a - b),
@@ -276,7 +276,7 @@ impl Vm {
                     thread.active.value = value;
                     charge!(f64::from(steps));
                 } else {
-                    let result = check!(self.binary_value(left, right, op.text(), host));
+                    let result = check!(self.binary_value(left, right, op, host));
                     thread.active.value = result.value;
                     charge!(f64::from(result.steps));
                 }
@@ -682,8 +682,8 @@ impl Vm {
                             (thread.stack[base + index], thread.stack[base + index + 1]);
                         let op = unit.comparisons[start as usize + index];
                         // Plain numbers: equality and ordering each add one step.
-                        let truth = match (left, right) {
-                            (Value::Number(a), Value::Number(b)) if steps <= 1000 => match op {
+                        let truth = match (left.kind(), right.kind()) {
+                            (Is::Number(a), Is::Number(b)) if steps <= 1000 => match op {
                                 Operator::Eq => Some(a == b),
                                 Operator::Ne => Some(a != b),
                                 Operator::Gt => Some(number_compare(a, b) > 0),
@@ -698,7 +698,7 @@ impl Vm {
                             steps += 1;
                             truth
                         } else {
-                            check!(self.pair(left, right, op.text(), &mut steps, host, true))
+                            check!(self.pair(left, right, op, &mut steps, host, true))
                         };
                         if !truth {
                             result = false;
@@ -842,6 +842,7 @@ impl Vm {
                     else {
                         unreachable!()
                     };
+                    let function_node = Id::from(function_node);
                     let lexical = function.lexical_scope;
                     let callee_unit = check!(self.function_unit(callee, function_node));
                     let scope = self.function_scope(
@@ -873,20 +874,20 @@ impl Vm {
                 Op::FunctionCheck { node } | Op::FunctionStart { node } => {
                     let code = &self.codes[module as usize];
                     let arguments = check!(
-                        self.sequence_len(code.cached(node as usize).expect("function arguments"))
+                        self.sequence_len(code.cached(Id::from(node)).expect("function arguments"))
                     );
-                    let Form::Function {
-                        name, parameters, ..
-                    } = &code.program.nodes[node as usize].form
-                    else {
+                    let Form::Function(number) = code.program.nodes[node as usize].form else {
                         unreachable!()
                     };
-                    let parameters = parameters.len();
+                    let function = &code.program.functions[number as usize];
+                    let parameters = function.parameters.len();
                     let defaults = unit.defaults.len() - 1;
                     if arguments > parameters || parameters - arguments > defaults {
                         if self.observe_nodes {
+                            let name = &code.program.words[function.name];
                             let name = name.encode_utf16().collect();
-                            let values = check!(self.sequence(code.cached(node as usize).unwrap()));
+                            let values =
+                                check!(self.sequence(code.cached(Id::from(node)).unwrap()));
                             let name = self.heap.text(name);
                             let values = self.heap.tuple(values);
                             check!(host.format_error(
@@ -906,7 +907,7 @@ impl Vm {
                 }
                 Op::DefaultSave { node } => {
                     let arguments = self.codes[module as usize]
-                        .cached(node as usize)
+                        .cached(Id::from(node))
                         .expect("function arguments");
                     let Some(values) = self.heap.sequence_mut(arguments) else {
                         unreachable!()
@@ -915,7 +916,7 @@ impl Vm {
                 }
                 Op::BindParameters { node } => {
                     let arguments = self.codes[module as usize]
-                        .cached(node as usize)
+                        .cached(Id::from(node))
                         .expect("function arguments");
                     let Some(Object::Sequence(values)) = self.heap.get(arguments) else {
                         fail!("InvalidCastException");
@@ -947,7 +948,7 @@ impl Vm {
                         name: unit.texts[text as usize].clone(),
                         implementation: Implementation::Script {
                             module,
-                            node: function as usize,
+                            node: function,
                         },
                         lexical_scope: Some(thread.active.scope()),
                         method_object: None,
@@ -968,10 +969,10 @@ impl Vm {
                         Condition::Literal(value) => value,
                         Condition::Lazy(node) => check!(self.literal(module, node, host)),
                     };
-                    let truth = match value {
-                        Value::Bool(truth) => truth,
-                        Value::Number(number) => number != 0.0,
-                        Value::None => false,
+                    let truth = match value.kind() {
+                        Is::Bool(truth) => truth,
+                        Is::Number(number) => number != 0.0,
+                        Is::None => false,
                         _ => check!(self.heap.truth_with(value, self.error_forgot_call)),
                     };
                     pc = if truth { then } else { otherwise } as usize;
@@ -1048,15 +1049,15 @@ impl Vm {
                     charge!(0.0);
                 }
                 Op::ImportNext { node, depth } => {
-                    let index = match thread.stack.last() {
-                        Some(Value::Number(index)) => *index as usize,
+                    let index = match thread.stack.last().map(|top| top.kind()) {
+                        Some(Is::Number(index)) => index as usize,
                         _ => unreachable!(),
                     };
-                    let Form::Import { modules, .. } =
-                        &self.codes[module as usize].program.nodes[node as usize].form
-                    else {
+                    let program = &self.codes[module as usize].program;
+                    let Form::Import(import) = program.nodes[node as usize].form else {
                         unreachable!()
                     };
+                    let modules = &program.imports[import as usize].modules;
                     let Some(name) = modules.get(index).cloned() else {
                         thread.stack.pop();
                         continue;
@@ -1135,13 +1136,14 @@ impl Vm {
                         };
                         let location = Location {
                             module: importer.module,
-                            node: node as usize,
+                            node: Id::from(node),
                         };
                         self.import_loaded(thread, location, loaded)?;
-                        let Some(Value::Number(index)) = thread.stack.last_mut() else {
+                        let Some(Is::Number(index)) = thread.stack.last().map(|top| top.kind())
+                        else {
                             unreachable!()
                         };
-                        *index += 1.0;
+                        *thread.stack.last_mut().unwrap() = Value::Number(index + 1.0);
                     }
                     resume_frame!();
                 }
@@ -1241,18 +1243,17 @@ impl Vm {
         location: Location,
         module: Value,
     ) -> Result<()> {
-        let Form::Import {
+        let program = &self.codes[location.module as usize].program;
+        let Form::Import(import) = program.nodes[location.node].form else {
+            unreachable!()
+        };
+        let ast::Import {
             unpack,
             unpack_all,
             variables,
             is_static,
             ..
-        } = self.codes[location.module as usize].program.nodes[location.node]
-            .form
-            .clone()
-        else {
-            unreachable!()
-        };
+        } = program.imports[import as usize].clone();
         let Some(Object::Module(metadata)) = self.heap.get(module) else {
             unreachable!()
         };
@@ -1263,7 +1264,7 @@ impl Vm {
         }
         if unpack_all {
             let version = self.heap.store(metadata.fields).version;
-            let fields = self.heap.store(metadata.fields).fields.clone();
+            let fields: Vec<_> = self.heap.store(metadata.fields).fields().collect();
             for binding in fields {
                 if self.heap.store(metadata.fields).version != version {
                     break;

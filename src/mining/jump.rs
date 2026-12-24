@@ -9,7 +9,7 @@ impl World {
             .filter(|f| {
                 names
                     .iter()
-                    .any(|n| n == &f.name || n == &f.record.id || n == &f.jump_unlock)
+                    .any(|n| n == &f.name || n == f.record.id() || n == &f.jump_unlock)
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -100,7 +100,7 @@ impl World {
         self.underground.generation.forced_features = forced.to_vec();
         self.begin_mining_terrain_reset();
         for i in 0..self.cells.len() {
-            let p = self.cells[i].position;
+            let p = self.size.position(i);
             self.initialize_mining_column(p, start)?;
             if start == 0
                 && self

@@ -3,10 +3,11 @@
 //! an Execution. Only SimulationDriver may advance timers (standalone only).
 use crate::{
     ast::builtin,
+    name::Name,
     numeric::{Duration, mono_i32},
     random::MonoRandom,
     surface::{self, Action, Advance, World},
-    value::{Heap, Value},
+    value::{Heap, Is, Value},
     vm::{Host, Location, Request, Thread, Vm},
     world::Direction,
 };
@@ -232,6 +233,12 @@ impl SimulationDriver for World {
         World::advance(self, goal, next, executing).map_err(|e| e.to_string())
     }
 }
+impl World {
+    /// The seed of a new drone's `random()`.
+    pub(crate) fn script_seed(&mut self) -> Result<i32, String> {
+        self.random.random.next_i32().map_err(|e| e.to_string())
+    }
+}
 impl SchedulerWorld for World {
     fn current_game_rules(&self) -> bool {
         self.catalogue.current_game_rules
@@ -251,7 +258,7 @@ impl SchedulerWorld for World {
         let (number, operations) = match request.code {
             builtin::GET_TIME => (self.clock.now.seconds(), 0.0),
             builtin::NUM_ITEMS => {
-                let Value::Resource { index, .. } = *request.arguments.first()? else {
+                let Is::Resource { index, .. } = request.arguments.first()?.kind() else {
                     return None;
                 };
                 (*self.stock.items.get(index as usize)?, self.operation_ops)
@@ -362,9 +369,7 @@ impl SchedulerWorld for World {
         World::ripen_under_drone(self, drone).map_err(|e| e.to_string())
     }
     fn script_random(&mut self, _: usize) -> Result<Option<MonoRandom>, String> {
-        Ok(Some(MonoRandom::new(
-            self.random.random.next_i32().map_err(|e| e.to_string())?,
-        )))
+        Ok(Some(MonoRandom::new(self.script_seed()?)))
     }
     // Keep the default adapter inside the shared scheduler's dispatcher, as
     // before extraction. Native ports remain synchronous callback boundaries.
@@ -493,9 +498,19 @@ impl World {
         name.cloned()
             .ok_or_else(|| "invalid catalogue index".into())
     }
-    fn action_request(&self, code: u16, args: &[Value]) -> Result<Action, String> {
-        let direction = || match args.first() {
-            Some(Value::Direction(value)) => Ok(Direction::ALL[*value as usize]),
+    fn entity_id(&self, value: Value) -> Result<u16, String> {
+        match value.kind() {
+            Is::Resource { category: 1, index }
+                if self.catalogue.entity_defs.len() > index as usize =>
+            {
+                Ok(index as u16)
+            }
+            _ => Err("invalid catalogue index".into()),
+        }
+    }
+    pub(crate) fn action_request(&self, code: u16, args: &[Value]) -> Result<Action, String> {
+        let direction = || match args.first().map(|value| value.kind()) {
+            Some(Is::Direction(value)) => Ok(Direction::ALL[value as usize]),
             _ => Err("expected direction".to_string()),
         };
         let optional = || {
@@ -513,7 +528,7 @@ impl World {
         Ok(match code {
             builtin::HARVEST => Action::Harvest,
             builtin::CAN_HARVEST => Action::CanHarvest,
-            builtin::PLANT => Action::Plant(self.resource_name(args[0])?),
+            builtin::PLANT => Action::Plant(self.entity_id(args[0])?),
             builtin::MOVE => Action::Move(direction()?),
             builtin::CAN_MOVE => Action::CanMove(direction()?),
             builtin::SWAP => Action::Swap(direction()?),
@@ -526,7 +541,7 @@ impl World {
             builtin::GET_GROUND_TYPE => Action::GetGround(optional()?),
             builtin::GET_WATER => Action::GetWater,
             builtin::USE_ITEM => {
-                let Value::Resource { index, .. } = args[0] else {
+                let Is::Resource { index, .. } = args[0].kind() else {
                     return Err("expected item".into());
                 };
                 Action::UseItem {
@@ -535,13 +550,13 @@ impl World {
                 }
             }
             builtin::NUM_ITEMS => {
-                let Value::Resource { index, .. } = args[0] else {
+                let Is::Resource { index, .. } = args[0].kind() else {
                     return Err("expected item".into());
                 };
                 Action::NumItems(index as usize)
             }
             builtin::GET_COST => {
-                if matches!(args[0], Value::Resource { category: 3, .. }) {
+                if matches!(args[0].kind(), Is::Resource { category: 3, .. }) {
                     Action::UnlockCost {
                         name: self.resource_name(args[0])?,
                         level: if args.len() > 1 {
@@ -551,7 +566,7 @@ impl World {
                         },
                     }
                 } else {
-                    Action::EntityCost(self.resource_name(args[0])?)
+                    Action::EntityCost(self.entity_id(args[0])?)
                 }
             }
             builtin::UNLOCK => Action::Unlock(self.resource_name(args[0])?),
@@ -564,7 +579,7 @@ impl World {
             builtin::SET_WORLD_SIZE => Action::SetWorldSize(mono_i32(number(0)?)),
             builtin::HOVER => Action::Hover(mono_i32(number(0)?)),
             builtin::GET_HOVER => Action::GetHover,
-            builtin::CHANGE_HAT => Action::ChangeHat(self.resource_name(args[0])?),
+            builtin::CHANGE_HAT => Action::ChangeHat(Name::new(&self.resource_name(args[0])?)),
             builtin::DO_A_FLIP => Action::DoFlip,
             builtin::PET_THE_PIGGY => Action::PetPiggy,
             _ => {
@@ -575,15 +590,15 @@ impl World {
             }
         })
     }
-    fn mining_request(
+    pub(crate) fn mining_request(
         &self,
         code: u16,
         args: &[Value],
         policy: EffectPolicy,
     ) -> Result<crate::mining::Action, String> {
         use crate::mining::Action as Mining;
-        let direction = || match args.first() {
-            Some(Value::Direction(value)) => Ok(Direction::ALL[*value as usize]),
+        let direction = || match args.first().map(|value| value.kind()) {
+            Some(Is::Direction(value)) => Ok(Direction::ALL[value as usize]),
             _ => Err("expected direction".to_string()),
         };
         let optional = || {
@@ -606,7 +621,7 @@ impl World {
             builtin::PROSPECT_QUARTZ => Mining::ProspectQuartz,
             builtin::PUSH => Mining::Push(direction()?),
             builtin::CAN_PUSH => Mining::CanPush(direction()?),
-            builtin::PLACE => Mining::Place(self.resource_name(args[0])?),
+            builtin::PLACE => Mining::Place(Name::new(&self.resource_name(args[0])?)),
             builtin::JUMP => {
                 if !policy.allow_jump {
                     return Err("error_jump_not_allowed".into());
@@ -637,44 +652,43 @@ impl World {
             }
         })
     }
-    fn world_value(&self, heap: &mut Heap, value: surface::Value) -> Result<Value, String> {
+    pub(crate) fn world_value(
+        &self,
+        heap: &mut Heap,
+        value: surface::Value,
+    ) -> Result<Value, String> {
         Ok(match value {
             surface::Value::None => Value::None,
             surface::Value::Bool(value) => Value::Bool(value),
             surface::Value::Number(value) => Value::Number(value),
             surface::Value::Direction(value) => Value::Direction(value),
             surface::Value::Text(value) => heap.string(&value),
-            surface::Value::Entity(index) => Value::Resource {
-                category: 1,
-                index: index as u32,
-            },
+            surface::Value::Entity(index) => Value::Resource(1, index as u32),
             surface::Value::Ground(name, variant) => {
-                Value::ground(self.catalogue.grounds[&name].id as u32, variant, &name)
+                let ground = self
+                    .catalogue
+                    .ground(name)
+                    .ok_or_else(|| format!("unknown_ground:{name}"))?;
+                heap.ground(ground.id as u32, variant, &ground.name)
             }
-            surface::Value::Position(position) => heap.tuple(vec![
+            surface::Value::Position(position) => heap.pair([
                 Value::Number(position.x as f64),
                 Value::Number(position.y as f64),
             ]),
             surface::Value::Companion(index, position) => {
-                let entity = Value::Resource {
-                    category: 1,
-                    index: index as u32,
-                };
-                let position = heap.tuple(vec![
+                let entity = Value::Resource(1, index as u32);
+                let position = heap.pair([
                     Value::Number(position.x as f64),
                     Value::Number(position.y as f64),
                 ]);
-                heap.tuple(vec![entity, position])
+                heap.pair([entity, position])
             }
             surface::Value::Cost(stock) => {
                 let dict = heap.dict();
                 for id in stock.ids() {
                     heap.dict_insert(
                         dict,
-                        Value::Resource {
-                            category: 0,
-                            index: id as u32,
-                        },
+                        Value::Resource(0, id as u32),
                         Value::Number(stock.items[id]),
                     )
                     .map_err(|error| format!("cost dictionary: {error:?}"))?;

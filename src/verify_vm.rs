@@ -28,7 +28,7 @@ impl ValueFormatter for FixtureHost {
     }
 }
 impl Host for FixtureHost {
-    fn resource_value(&self, _: &str, _: &str) -> crate::value::Result<Value> {
+    fn resource_value(&self, _: &str, _: &str, _: &mut Heap) -> crate::value::Result<Value> {
         Err(ValueError::new("unsupported_fixture_resource"))
     }
     fn constant_bag(&self, name: &str, heap: &mut Heap) -> crate::value::Result<Value> {
@@ -149,9 +149,10 @@ pub fn verify(reader: impl BufRead) -> Result<Verification, String> {
                         .active
                         .current
                         .map(|location| {
-                            let node = &machine.codes[location.module as usize].program.nodes
-                                [location.node];
-                            (ast_trace::details(&node.form).0, node.start, node.end)
+                            let program = &machine.codes[location.module as usize].program;
+                            let node = &program.nodes[location.node];
+                            let (kind, _) = ast_trace::details(program, &node.form);
+                            (kind, node.start, node.end)
                         })
                         .unwrap_or(("-", -1, -1));
                     let actual_shape = machine
@@ -177,12 +178,16 @@ pub fn verify(reader: impl BufRead) -> Result<Verification, String> {
                         ));
                     }
                     let globals = machine.scopes[state.active.globals as usize].fields;
-                    let variables = &machine.codes[0].program.variables;
+                    let program = &machine.codes[0].program;
+                    let variables: std::collections::BTreeSet<&str> = program
+                        .variables
+                        .iter()
+                        .map(|name| &program.words[*name])
+                        .collect();
                     expected_globals = machine
                         .heap
                         .store(globals)
-                        .fields
-                        .iter()
+                        .fields()
                         .filter(|binding| {
                             variables.contains(machine.heap.symbol_name(binding.symbol))
                         })

@@ -289,7 +289,8 @@ impl Counterfactual {
             self.modules
                 .insert(module_id, ModuleLines::from_source(code.name.as_ref(), units));
         }
-        let line = if let Some(&cached) = self.node_lines.get(&(module_id, location.node)) {
+        let node_idx = location.node.index();
+        let line = if let Some(&cached) = self.node_lines.get(&(module_id, node_idx)) {
             cached
         } else {
             let start = vm
@@ -297,10 +298,10 @@ impl Counterfactual {
                 .get(module_id as usize)?
                 .program
                 .nodes
-                .get(location.node)?
+                .get(node_idx)?
                 .start;
             let line = self.modules[&module_id].line_at(start);
-            self.node_lines.insert((module_id, location.node), line);
+            self.node_lines.insert((module_id, node_idx), line);
             line
         };
         Some((self.modules[&module_id].name_lower.as_str(), line))

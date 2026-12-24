@@ -72,12 +72,7 @@ impl ErrorView {
                 let scope = &execution.vm.scopes[*scope as usize];
                 if let Some(location) = scope.function {
                     let code = &execution.vm.codes[location.module as usize];
-                    let node = &code.program.nodes[location.node];
-                    let function = if let crate::ast::Form::Function { name, .. } = &node.form {
-                        name.clone()
-                    } else {
-                        String::new()
-                    };
+                    let function = code.program.function_name(location.node).to_owned();
                     view.stack.push(StackFrame {
                         module: code.name.to_string(),
                         function,
@@ -184,7 +179,7 @@ pub(super) fn snapshot(
             .cells
             .iter()
             .map(|cell| CellView {
-                ground: cell.ground.clone(),
+                ground: cell.ground.to_string(),
                 water: cell.water,
                 depth: cell.depth,
                 entity: cell.entity.and_then(|id| world.entity(id)).map(|entity| {
@@ -198,9 +193,8 @@ pub(super) fn snapshot(
                         }
                     });
                     let variant = match entity.kind {
-                        Kind::Sunflower { number, .. }
-                        | Kind::Cactus { number, .. }
-                        | Kind::Pumpkin { number } => number,
+                        Kind::Sunflower { number, .. } | Kind::Cactus { number, .. } => number,
+                        Kind::Pumpkin { .. } => world.pumpkin_number(entity).get(),
                         Kind::Bamboo { height, .. } => height,
                         _ => 0,
                     };
@@ -244,19 +238,16 @@ pub(super) fn snapshot(
                         growth,
                         grown,
                         variant,
-                        orientation: entity.orientation as u8,
+                        orientation: world.orientation(entity) as u8,
                         goo_index: entity
                             .growth
                             .as_ref()
                             .and_then(|growth| growth.weird.then_some(growth.goo_index)),
-                        companion: entity
-                            .companion
-                            .as_ref()
-                            .map(|(def_id, pos)| CompanionView {
-                                entity: world.def(*def_id).name.clone(),
-                                x: pos.x,
-                                y: pos.y,
-                            }),
+                        companion: entity.companion().map(|(def_id, pos)| CompanionView {
+                            entity: world.def(def_id).name.clone(),
+                            x: pos.x,
+                            y: pos.y,
+                        }),
                     }
                 }),
             })
@@ -271,7 +262,7 @@ pub(super) fn snapshot(
                 x: drone.position.x,
                 y: drone.position.y,
                 depth: drone.depth,
-                hat: drone.hat.clone(),
+                hat: drone.hat.to_string(),
                 flight_height: drone.flight_height,
                 digging_remaining_ns: drone.digging_remaining(world.clock.now).0,
             })

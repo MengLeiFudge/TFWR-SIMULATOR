@@ -1,6 +1,6 @@
 [package]
 name = "tfwr-sim"
-version = "0.4.1"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.99"
 description = "Fast offline simulator for The Farmer Was Replaced scripts (CLI and local web UI)"
@@ -30,7 +30,7 @@ codegen-units = 1
 panic = "abort"
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [[example]]
 name = "pgo_build"

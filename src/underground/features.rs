@@ -4,12 +4,21 @@ use crate::{
     assets::{FeatureDef, Record},
     farm::{Math, Unlocks},
     mining::{Controllers, Pyramid, pyramid_height},
+    numeric::round_even,
 };
 use std::collections::BTreeSet;
 
 pub trait Noise {
     fn evaluate2(&self, seed: i32, x: f64, y: f64) -> Result<f64>;
     fn evaluate3(&self, seed: i32, x: f64, y: f64, z: f64) -> Result<f64>;
+    /// `evaluate3` at the depths of a chunk's column.
+    fn column(&self, seed: i32, x: f64, y: f64, z: [f64; 16]) -> Result<[f64; 16]> {
+        let mut column = z;
+        for value in &mut column {
+            *value = self.evaluate3(seed, x, y, *value)?;
+        }
+        Ok(column)
+    }
 }
 pub struct UnavailableNoise;
 impl Noise for UnavailableNoise {
@@ -39,10 +48,21 @@ impl Noise for CachedNoise {
             .evaluate3(x, y, z)
             .map_err(|_| Error("IndexOutOfRangeException".into()))
     }
+    fn column(&self, seed: i32, x: f64, y: f64, mut z: [f64; 16]) -> Result<[f64; 16]> {
+        let mut noises = self.0.borrow_mut();
+        let noise = noises
+            .entry(seed)
+            .or_insert_with(|| crate::opensimplex::OpenSimplexNoise::new(seed as i64));
+        for part in z.as_chunks_mut::<8>().0 {
+            *part = noise
+                .evaluate3_column(x, y, part)
+                .map_err(|_| Error("IndexOutOfRangeException".into()))?;
+        }
+        Ok(z)
+    }
 }
 pub struct Context<'a> {
     pub catalogue: &'a Catalogue,
-    pub materials: &'a BTreeMap<String, Ground>,
     pub unlocks: &'a Unlocks,
     pub math: &'a dyn Math,
     pub noise: &'a dyn Noise,
@@ -57,11 +77,8 @@ fn asset<T>(r: std::result::Result<T, crate::assets::AssetError>) -> Result<T> {
     r.map_err(|e| Error(e.to_string()))
 }
 impl Context<'_> {
-    fn material(&self, name: &str) -> Result<Ground> {
-        self.materials
-            .get(name)
-            .cloned()
-            .ok_or_else(|| Error(format!("unknown_ground:{name}")))
+    fn material(&self, name: Name) -> Result<Ground> {
+        Ground::named(self.catalogue, name)
     }
     pub(super) fn int(&self, r: &Record, k: &str) -> Result<i32> {
         asset(r.integer(k))
@@ -83,9 +100,9 @@ impl Context<'_> {
             .catalogue
             .grounds
             .values()
-            .find(|g| g.record.id == id)
+            .find(|g| g.record.id() == id)
             .ok_or_else(|| Error(format!("unknown_ground_asset:{id}")))?;
-        self.material(&def.name)
+        Ok(Ground::new(def))
     }
     fn draw(&mut self, min: i32, max: i32) -> Result<i32> {
         self.random
@@ -96,7 +113,7 @@ impl Context<'_> {
         for x in bounds.min.x..bounds.max.x {
             for y in bounds.min.y..bounds.max.y {
                 for z in bounds.min.z..bounds.max.z {
-                    self.put(Point::new(x, y, z), ground.clone())?;
+                    self.put(Point::new(x, y, z), *ground)?;
                 }
             }
         }
@@ -212,7 +229,7 @@ impl Context<'_> {
                     .mushrooms
                     .register(bounds.min.z, bounds.max.z);
                 let mut previous = vec![-1; self.size.width as usize * self.size.height as usize];
-                let ground = self.material("mushroom")?;
+                let ground = self.material(Name::MUSHROOM)?;
                 for z in bounds.min.z..bounds.max.z {
                     for x in bounds.min.x..bounds.max.x {
                         for y in bounds.min.y..bounds.max.y {
@@ -224,7 +241,7 @@ impl Context<'_> {
                                 }
                             };
                             previous[index] = kind;
-                            let mut tile = ground.clone();
+                            let mut tile = ground;
                             tile.set_variant(Variant::Mushroom {
                                 stratum,
                                 kind: kind as u8,
@@ -288,8 +305,8 @@ impl Context<'_> {
                                 + 1.0)
                                 * 0.5
                                 * range) as i32;
-                        self.put(Point::new(x, y, z), ground.clone())?;
-                        self.put(Point::new(x, y, z + 1), ground.clone())?;
+                        self.put(Point::new(x, y, z), ground)?;
+                        self.put(Point::new(x, y, z + 1), ground)?;
                         bounds.encapsulate(Point::new(x, y, z));
                         bounds.encapsulate(Point::new(x, y, z + 1));
                     }
@@ -306,22 +323,15 @@ impl Context<'_> {
                 let maximum = asset(self.catalogue.design.object("balancingDesignConstants"))?
                     .integer("maxStability")
                     .map_err(|e| Error(e.to_string()))?;
+                let depths = std::array::from_fn(|layer| (start + layer as i32) as f64 / 3.0);
                 for x in 0..self.size.width {
                     for y in 0..self.size.height {
-                        for z in start..start + 16 {
-                            let increment = (3.0
-                                * self
-                                    .noise
-                                    .evaluate3(
-                                        seed,
-                                        x as f64 / 3.0,
-                                        y as f64 / 3.0,
-                                        z as f64 / 3.0,
-                                    )?
-                                    .abs()) as i32
-                                - 1;
+                        let (east, north) = (x as f64 / 3.0, y as f64 / 3.0);
+                        let noise = self.noise.column(seed, east, north, depths)?;
+                        for (z, noise) in (start..).zip(noise) {
+                            let increment = (3.0 * noise.abs()) as i32 - 1;
                             let ground = self.chunk.at_mut(Point::new(x, y, z), self.size);
-                            if ground.definition.is_some() {
+                            if ground.name != Name::NONE {
                                 ground.stability = (ground.stability + increment).clamp(1, maximum);
                             }
                         }
@@ -373,32 +383,26 @@ impl Context<'_> {
             }
             let sand = self.ground(r, "ground")?;
             let base = self.ground(r, "pyramidFoundationGround")?;
-            let mut dirt = self.material("dirt")?;
+            let mut dirt = self.material(Name::DIRT)?;
             dirt.hardness = 1;
             dirt.stability = 1;
             for x in 0..width {
                 for y in 0..width {
                     self.put(
                         Point::new(bounds.min.x + x, bounds.min.y + y, foundation),
-                        base.clone(),
+                        base,
                     )?;
                     let column_height = pyramid_height(x, y, width);
                     let mut z = bottom;
                     if !erosion.contains(&Position::new(x, y)) {
                         while z > bottom - column_height {
-                            self.put(
-                                Point::new(bounds.min.x + x, bounds.min.y + y, z),
-                                sand.clone(),
-                            )?;
+                            self.put(Point::new(bounds.min.x + x, bounds.min.y + y, z), sand)?;
                             z -= 1;
                         }
                     }
                     let cover = self.draw(1, 3)?;
                     while z > bottom - column_height - cover && z >= self.chunk.starting_depth {
-                        self.put(
-                            Point::new(bounds.min.x + x, bounds.min.y + y, z),
-                            dirt.clone(),
-                        )?;
+                        self.put(Point::new(bounds.min.x + x, bounds.min.y + y, z), dirt)?;
                         z -= 1;
                     }
                 }
@@ -457,7 +461,7 @@ impl Context<'_> {
                         "PetrifiedPumpkinsFeature" | "OreVeinFeature" | "HardPatchesFeature"
                     ) && f.contains(p)
                 }) {
-                    self.put(p, ground.clone())?;
+                    self.put(p, ground)?;
                     self.chunk.ore_cache.get_mut("quartz").unwrap().push(p);
                     bound.encapsulate(p);
                 }
@@ -534,7 +538,7 @@ impl Context<'_> {
                             continue;
                         }
                         count += 1;
-                        self.put(point, ground.clone())?;
+                        self.put(point, ground)?;
                         self.chunk.ore_cache.get_mut("iron").unwrap().push(point);
                         bounds.encapsulate(point);
                         let mut neighbors = crate::mining::NEIGHBORS4
@@ -575,10 +579,10 @@ impl Context<'_> {
                     return Ok(None);
                 }
                 let clay = self.ground(r, "ground")?;
-                let mut dirt = self.material("dirt")?;
+                let mut dirt = self.material(Name::DIRT)?;
                 dirt.hardness = 1;
                 dirt.stability = 1;
-                let rock = self.material("rock")?;
+                let rock = self.material(Name::ROCK)?;
                 for x in 0..self.size.width {
                     for y in 0..self.size.height {
                         let noise = self.noise.evaluate2(
@@ -593,12 +597,12 @@ impl Context<'_> {
                                 * self.single(r, "noiseHeightMultiplier")?)
                                 as i32;
                         for z in (self.chunk.starting_depth..depth).rev() {
-                            self.put(Point::new(x, y, z), dirt.clone())?;
+                            self.put(Point::new(x, y, z), dirt)?;
                         }
-                        self.put(Point::new(x, y, depth), clay.clone())?;
-                        self.put(Point::new(x, y, depth + 1), clay.clone())?;
+                        self.put(Point::new(x, y, depth), clay)?;
+                        self.put(Point::new(x, y, depth + 1), clay)?;
                         for z in depth + 2..self.chunk.starting_depth + 16 {
-                            self.put(Point::new(x, y, z), rock.clone())?;
+                            self.put(Point::new(x, y, z), rock)?;
                         }
                     }
                 }
@@ -659,11 +663,11 @@ impl Context<'_> {
                         if depth >= 16 {
                             break;
                         }
-                        self.put(Point::new(p.x, p.y, depth), ground.clone())?;
+                        self.put(Point::new(p.x, p.y, depth), ground)?;
                         if depth + 1 >= 16 {
                             break;
                         }
-                        self.put(Point::new(p.x, p.y, depth + 1), ground.clone())?;
+                        self.put(Point::new(p.x, p.y, depth + 1), ground)?;
                     }
                 }
                 Ok(Some(vec![Bounds::new(
@@ -706,8 +710,8 @@ impl Context<'_> {
         while x < origin.x + width + self.draw(-1, 1)? {
             let mut y = origin.y;
             while y < origin.y + height + self.draw(-1, 1)? {
-                self.put(Point::new(x, y, depth), ground.clone())?;
-                self.put(Point::new(x, y, depth + 1), ground.clone())?;
+                self.put(Point::new(x, y, depth), ground)?;
+                self.put(Point::new(x, y, depth + 1), ground)?;
                 visited.insert(Position::new(x, y));
                 candidates.extend(
                     crate::mining::neighbors8(Position::new(x, y))
@@ -760,16 +764,16 @@ impl Context<'_> {
                         if !self.size.contains(extra) {
                             continue;
                         }
-                        self.put(Point::new(extra.x, extra.y, depth), ground.clone())?;
-                        self.put(Point::new(extra.x, extra.y, depth + 1), ground.clone())?;
+                        self.put(Point::new(extra.x, extra.y, depth), ground)?;
+                        self.put(Point::new(extra.x, extra.y, depth + 1), ground)?;
                         visited.insert(extra);
                         next.extend(
                             crate::mining::neighbors8(extra).filter(|p| self.size.contains(*p)),
                         );
                     }
                 }
-                self.put(Point::new(p.x, p.y, depth), ground.clone())?;
-                self.put(Point::new(p.x, p.y, depth + 1), ground.clone())?;
+                self.put(Point::new(p.x, p.y, depth), ground)?;
+                self.put(Point::new(p.x, p.y, depth + 1), ground)?;
                 visited.insert(p);
                 next.extend(crate::mining::neighbors8(p).filter(|p| self.size.contains(*p)));
             }
@@ -790,8 +794,12 @@ impl Context<'_> {
             asset(self.catalogue.design.object("balancingDesignConstants"))?
                 .integer("maxStability"),
         )?;
+        let skip_all = self.single(r, "skipAllChance")?;
+        let skip_tile = self.single(r, "skipTileChance")?;
+        let base = self.int(r, "baseHardness")? as f64;
+        let increase = self.single(r, "hardnessIncreaseFrequency")?;
         let mut bounds = vec![];
-        let rock = self.material("rock")?;
+        let rock = self.material(Name::ROCK)?;
         for x in (0..self.size.width).step_by(horizontal as usize) {
             let rx = horizontal.min(self.size.width - x) - 2;
             if rx < 0 {
@@ -806,7 +814,7 @@ impl Context<'_> {
                     .step_by(vertical as usize)
                 {
                     let rz = vertical.min(self.chunk.starting_depth + 16 - z) - 2;
-                    if rz < 0 || self.random.next_double() < self.single(r, "skipAllChance")? {
+                    if rz < 0 || self.random.next_double() < skip_all {
                         continue;
                     }
                     let origin = Point::new(
@@ -817,14 +825,10 @@ impl Context<'_> {
                     for dx in 0..2 {
                         for dy in 0..2 {
                             for dz in 0..2 {
-                                if (self.random.next_i32() as f64)
-                                    >= self.single(r, "skipTileChance")?
-                                {
-                                    let hardness = (self.int(r, "baseHardness")? as f64
-                                        + self.single(r, "hardnessIncreaseFrequency")?
-                                            * (origin.z + dz - self.loop_start_depth) as f64)
-                                        as i32;
-                                    let mut tile = rock.clone();
+                                if self.random.next_i32() as f64 >= skip_tile {
+                                    let depth = origin.z + dz - self.loop_start_depth;
+                                    let hardness = (base + increase * depth as f64) as i32;
+                                    let mut tile = rock;
                                     tile.hardness = hardness;
                                     tile.stability = hardness.min(maximum);
                                     self.put(origin.offset(Point::new(dx, dy, dz)), tile)?;
@@ -853,8 +857,8 @@ impl Context<'_> {
             return Err(Error("nonterminating_native_feature".into()));
         }
         let mut bounds = vec![];
-        let ground = self.material("petrified_pumpkin")?;
-        let mut dirt = self.material("dirt")?;
+        let ground = self.material(Name::PETRIFIED_PUMPKIN)?;
+        let mut dirt = self.material(Name::DIRT)?;
         dirt.hardness = 1;
         dirt.stability = 0;
         for x in (0..self.size.width).step_by(horizontal as usize) {
@@ -889,10 +893,10 @@ impl Context<'_> {
                         for dy in 0..width {
                             let above = origin.offset(Point::new(dx, dy, -1));
                             if !self.chunk.features.iter().any(|f| f.contains(above)) {
-                                self.put(above, dirt.clone())?;
+                                self.put(above, dirt)?;
                             }
                             for dz in 0..width {
-                                let mut tile = ground.clone();
+                                let mut tile = ground;
                                 tile.set_petrified_identity(width, dx, dy, dz);
                                 self.put(origin.offset(Point::new(dx, dy, dz)), tile)?;
                             }
@@ -922,6 +926,8 @@ impl Context<'_> {
         depths.sort_by_key(|(key, _)| *key);
         let limit = ((self.size.width * self.size.width) as f64 * 0.8_f32 as f64) as i32;
         let ground = self.ground(r, "coal")?;
+        let skip_corner = self.single(r, "veinCornerSkipChance")?;
+        let mut visited = vec![false; self.size.width as usize * self.size.height as usize];
         let mut result = vec![];
         for (_, z) in depths.into_iter().take(count.max(0) as usize) {
             let p = Position::new(
@@ -930,22 +936,22 @@ impl Context<'_> {
             );
             let mut bounds = Bounds::point(Point::new(p.x, p.y, z));
             let mut queue = VecDeque::from([p]);
-            let mut visited = BTreeSet::new();
+            visited.fill(false);
             let mut count = 0;
             while !queue.is_empty() && count < limit {
                 let p = queue.pop_front().unwrap();
-                visited.insert(p);
-                self.put(Point::new(p.x, p.y, z), ground.clone())?;
+                visited[self.size.index(p)] = true;
+                self.put(Point::new(p.x, p.y, z), ground)?;
                 bounds.encapsulate(Point::new(p.x, p.y, z));
                 for neighbor in crate::mining::neighbors4(p) {
-                    if self.size.contains(neighbor) && !visited.contains(&neighbor) {
+                    if self.size.contains(neighbor) && !visited[self.size.index(neighbor)] {
                         queue.push_back(neighbor);
                     }
                 }
                 for neighbor in crate::mining::diagonals(p) {
                     if self.size.contains(neighbor)
-                        && self.random.next_double() > self.single(r, "veinCornerSkipChance")?
-                        && !visited.contains(&neighbor)
+                        && self.random.next_double() > skip_corner
+                        && !visited[self.size.index(neighbor)]
                     {
                         queue.push_back(neighbor);
                     }
@@ -970,17 +976,33 @@ impl Context<'_> {
             x as f64 / 25.0 + 100.0,
             y as f64 / 25.0 + 100.0,
             z as f64 / 10.0,
-        )? as f32;
-        let mut b = ((z as f64 + n as f64 * 15.0) * frequency) as f32;
-        let a =
-            (self.noise.evaluate3(seed, x as f64, y as f64, z as f64)? as f32 as f64 + 1.0) as f32;
+        )?;
+        let a = self.noise.evaluate3(seed, x as f64, y as f64, z as f64)?;
+        Ok(Self::layer_value(frequency, z, [n, a], t))
+    }
+    /// The layers at depth `z` with coarse and fine noise.
+    fn layer_value(frequency: f64, z: i32, [n, a]: [f64; 2], t: f32) -> i32 {
+        let mut b = ((z as f64 + n as f32 as f64 * 15.0) * frequency) as f32;
+        let a = (a as f32 as f64 + 1.0) as f32;
         b = (a as f64 + (b as f64 - a as f64) * t as f64) as f32;
-        let rounded = (b as f64 / 1.2_f32 as f64).round_ties_even() as i32;
-        Ok((rounded as f64 * 1.2_f32 as f64) as i32)
+        let rounded = round_even(b as f64 / 1.2_f32 as f64) as i32;
+        (rounded as f64 * 1.2_f32 as f64) as i32
+    }
+    /// The coarse and fine noise of a column's layers from depth `first`.
+    fn layer_noises(&self, seed: i32, x: i32, y: i32, first: i32) -> Result<[[f64; 16]; 2]> {
+        let depths = std::array::from_fn(|layer| (first + layer as i32) as f64);
+        let (east, north) = (x as f64, y as f64);
+        let coarse = self.noise.column(
+            seed,
+            east / 25.0 + 100.0,
+            north / 25.0 + 100.0,
+            depths.map(|depth| depth / 10.0),
+        )?;
+        Ok([coarse, self.noise.column(seed, east, north, depths)?])
     }
     fn layered(&mut self, r: &Record) -> Result<Option<Vec<Bounds>>> {
         let seed = self.random.next_i32();
-        let bands = asset(r.array("bands"))?;
+        let bands = asset(r.records("bands"))?;
         struct Band {
             start: i32,
             end: i32,
@@ -988,22 +1010,15 @@ impl Context<'_> {
             transition: i32,
         }
         let mut parsed = vec![];
-        for (index, value) in bands.iter().enumerate() {
-            let band = Record::new(
-                format!("{}.bands[{index}]", r.id),
-                "Band".into(),
-                value
-                    .as_object()
-                    .ok_or_else(|| Error("invalid_band".into()))?
-                    .clone(),
-            );
+        for band in bands {
+            let band = band.ok_or_else(|| Error("invalid_band".into()))?;
             parsed.push(Band {
                 start: self.int(&band, "start")?,
                 end: self.int(&band, "end")?,
                 ground: if asset(band.reference("groundSoOrNull"))?.is_some() {
                     self.ground(&band, "groundSoOrNull")?
                 } else {
-                    self.material("dirt")?
+                    self.material(Name::DIRT)?
                 },
                 transition: self.int(&band, "hardnessAfterTransition")?,
             });
@@ -1012,83 +1027,96 @@ impl Context<'_> {
         let max_hardness = self.int(&balancing, "maxHardness")?;
         let max_stability = self.int(&balancing, "maxStability")?;
         let frequency = self.single(r, "hardnessIncreaseFrequency")?;
-        let dirt = self.material("dirt")?;
-        let rock = self.material("rock")?;
-        // Noise is pure. Reuse the depth-only blend across columns and the
-        // transition offset across all cells in one column's inter-band gap.
-        let mut blends = BTreeMap::new();
+        let dirt = self.material(Name::DIRT)?;
+        let rock = self.material(Name::ROCK)?;
+        // Noise is pure, so what depends only on the depth is kept for all
+        // columns, and the offsets below bands for one.
+        #[derive(Clone, Copy)]
+        enum Layer {
+            Filled(Ground),
+            /// Below this band and above the next.
+            Below(usize),
+        }
+        let first = self.chunk.starting_depth;
+        let first_relative = self.pretend_depth.unwrap_or(first - self.loop_start_depth);
+        let mut layers = [None; 16];
+        let mut blends = [None; 16];
+        let mut last_blends = vec![None; parsed.len()];
+        let mut offsets = vec![None; parsed.len()];
         for x in 0..self.size.width {
             for y in 0..self.size.height {
-                let mut offsets = vec![None; parsed.len()];
-                for z in self.chunk.starting_depth..self.chunk.starting_depth + 16 {
-                    let p = Point::new(x, y, z);
-                    if self.chunk.at(p, self.size).definition.is_some() {
+                offsets.fill(None);
+                let mut noises = None;
+                let column = self.chunk.index(Point::new(x, y, first), self.size);
+                for layer in 0..16 {
+                    let block = column + layer;
+                    if self.chunk.tiles[block].name != Name::NONE {
                         continue;
                     }
-                    if z >= 200000000 {
-                        self.put(p, self.material("bedrock")?)?;
-                        continue;
-                    }
-                    let relative = self
-                        .pretend_depth
-                        .map_or(z - self.loop_start_depth, |depth| {
-                            z - self.chunk.starting_depth + depth
-                        });
-                    let index = parsed
-                        .iter()
-                        .position(|b| relative < b.end)
-                        .unwrap_or(parsed.len());
-                    let band = parsed.get(index);
-                    if let Some(band) = band
-                        && relative >= band.start
-                    {
-                        self.put(p, band.ground.clone())?;
-                        continue;
-                    }
-                    let previous = parsed
-                        .get(index.wrapping_sub(1))
-                        .ok_or_else(|| Error("ArgumentOutOfRangeException".into()))?;
-                    let offset = if let Some(offset) = offsets[index - 1] {
-                        offset
-                    } else {
-                        let offset = match previous.transition {
-                            0 | 1 => {
-                                let t = match blends.get(&previous.end) {
-                                    Some(t) => *t,
-                                    None => {
-                                        let t = self.layer_blend(seed, previous.end)?;
-                                        blends.insert(previous.end, t);
-                                        t
-                                    }
-                                };
-                                -self.eval_layer(frequency, seed, x, y, previous.end, t)?
-                                    + previous.ground.hardness
-                                    + previous.transition
-                            }
-                            2 => 0,
-                            _ => return Err(Error("ArgumentOutOfRangeException".into())),
-                        };
-                        offsets[index - 1] = Some(offset);
-                        offset
-                    };
-                    let t = match blends.get(&relative) {
-                        Some(t) => *t,
+                    let relative = first_relative + layer as i32;
+                    let known = match layers[layer] {
+                        Some(known) => known,
                         None => {
-                            let t = self.layer_blend(seed, relative)?;
-                            blends.insert(relative, t);
-                            t
+                            let index = parsed.iter().position(|band| relative < band.end);
+                            let index = index.unwrap_or(parsed.len());
+                            let known = match parsed.get(index) {
+                                _ if first + layer as i32 >= 200000000 => {
+                                    Layer::Filled(self.material(Name::BEDROCK)?)
+                                }
+                                Some(band) if relative >= band.start => Layer::Filled(band.ground),
+                                _ if index > 0 => Layer::Below(index - 1),
+                                _ => return Err(Error("ArgumentOutOfRangeException".into())),
+                            };
+                            *layers[layer].insert(known)
                         }
                     };
-                    let value = self.eval_layer(frequency, seed, x, y, relative, t)? + offset;
+                    let above = match known {
+                        Layer::Filled(ground) => {
+                            self.chunk.tiles[block] = ground;
+                            continue;
+                        }
+                        Layer::Below(above) => above,
+                    };
+                    let offset = match offsets[above] {
+                        Some(offset) => offset,
+                        None => {
+                            let previous: &Band = &parsed[above];
+                            let offset = match previous.transition {
+                                0 | 1 => {
+                                    let t = match last_blends[above] {
+                                        Some(t) => t,
+                                        None => *last_blends[above]
+                                            .insert(self.layer_blend(seed, previous.end)?),
+                                    };
+                                    -self.eval_layer(frequency, seed, x, y, previous.end, t)?
+                                        + previous.ground.hardness
+                                        + previous.transition
+                                }
+                                2 => 0,
+                                _ => return Err(Error("ArgumentOutOfRangeException".into())),
+                            };
+                            *offsets[above].insert(offset)
+                        }
+                    };
+                    let t = match blends[layer] {
+                        Some(t) => t,
+                        None => *blends[layer].insert(self.layer_blend(seed, relative)?),
+                    };
+                    let noises = match &noises {
+                        Some(noises) => noises,
+                        None => noises.insert(self.layer_noises(seed, x, y, first_relative)?),
+                    };
+                    let noise = noises.map(|noise| noise[layer]);
+                    let value = Self::layer_value(frequency, relative, noise, t) + offset;
                     let hardness = value.clamp(1, max_hardness);
                     let mut tile = if relative >= 16 && (hardness == 2 || hardness == 3) {
-                        rock.clone()
+                        rock
                     } else {
-                        dirt.clone()
+                        dirt
                     };
                     tile.hardness = hardness;
                     tile.stability = value.clamp(1, max_stability);
-                    self.put(p, tile)?;
+                    self.chunk.tiles[block] = tile;
                 }
             }
         }

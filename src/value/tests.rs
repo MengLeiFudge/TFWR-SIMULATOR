@@ -58,7 +58,7 @@ fn collection_traces_closures_receivers_stores_and_cycles_before_reusing_slots()
     assert!(heap.get(cycle).is_some());
     assert!(heap.get(receiver).is_some());
     assert!(heap.get(function).is_some());
-    assert!(heap.get(dead).is_none());
+    assert!(!heap.is_live_value(dead));
     let replacement = heap.string("reused");
     assert_eq!(replacement, dead);
     assert_eq!(heap.store_get(global, "cycle"), Some((cycle, false)));
@@ -171,7 +171,7 @@ fn ground_name_hash_and_managed_identity_tuple_hash_are_distinct() {
     // Original Core/Utils/Unity probe: 32 distinct GroundSO wrappers sharing one
     // objectName collapse as direct keys, but remain 32 tuple and nested keys.
     let mut heap = Heap::new();
-    let first = Value::ground(7, 0, "mushroom");
+    let first = heap.ground(7, 0, "mushroom");
     let first_tuple = heap.tuple(vec![first]);
     let first_nested = heap.tuple(vec![first_tuple]);
     let direct = heap.dict();
@@ -185,7 +185,7 @@ fn ground_name_hash_and_managed_identity_tuple_hash_are_distinct() {
     heap.dict_insert(nested, first_nested, Value::Number(1.))
         .unwrap();
     for variant in 0..32 {
-        let ground = Value::ground(7, variant, "mushroom");
+        let ground = heap.ground(7, variant, "mushroom");
         let tuple = heap.tuple(vec![ground]);
         let outer = heap.tuple(vec![tuple]);
         let mut steps = 0;
@@ -209,7 +209,7 @@ fn ground_name_hash_and_managed_identity_tuple_hash_are_distinct() {
     }
     assert_eq!(heap.count(direct_set).unwrap(), 1);
     assert_eq!(heap.count(tuple_set).unwrap(), 32);
-    assert_eq!(std::mem::size_of::<Value>(), 16);
+    assert_eq!(std::mem::size_of::<Value>(), 8);
 }
 
 /// What copying a table did before it was built in one pass: a new table,
@@ -388,7 +388,7 @@ fn table_copy_merges_keys_a_snapshot_held_twice() {
 #[test]
 fn copied_scalar_leaves_detach_on_either_write_and_trace_new_edges() {
     let mut heap = Heap::new();
-    let source = heap.list(vec![Value::Number(-0.0)]);
+    let source = heap.list(vec![Value::Number(-0.0); 7]);
     let mut copies = CloneMap::default();
     let first = heap.deep_copy(source, &mut copies).unwrap();
     assert_ne!(source, first);
@@ -403,15 +403,15 @@ fn copied_scalar_leaves_detach_on_either_write_and_trace_new_edges() {
     heap.append(source, Value::Bool(true)).unwrap();
     let nested = heap.list(vec![Value::Number(42.0)]);
     heap.append(first, nested).unwrap();
-    assert_eq!(heap.count(second).unwrap(), 1);
+    assert_eq!(heap.count(second).unwrap(), 7);
     heap.collect(&[first, second], &[]).unwrap();
     assert!(heap.get(nested).is_some());
-    assert!(heap.get(source).is_none());
+    assert!(!heap.is_live_value(source));
     // The last owner may reuse the buffer, but must become traceable too.
     heap.append(second, nested).unwrap();
     heap.collect(&[second], &[]).unwrap();
     assert!(heap.get(nested).is_some());
-    assert!(heap.get(first).is_none());
+    assert!(!heap.is_live_value(first));
 }
 
 #[test]
@@ -428,4 +428,45 @@ fn tuple_with_a_nested_list_still_copies_the_list_and_preserves_aliases() {
     assert_ne!(child, list);
     heap.append(child, Value::None).unwrap();
     assert_eq!(heap.count(list).unwrap(), 1);
+}
+
+#[test]
+fn what_is_kept_of_a_tuple_is_what_its_elements_say() {
+    let mut heap = Heap::new();
+    let text = heap.string("text");
+    let mut keys = vec![
+        Value::Number(0.0),
+        Value::Number(-0.0),
+        Value::Number(f64::NAN),
+        Value::Number(7.5),
+        Value::Bool(true),
+        Value::Number(1.0),
+        Value::None,
+        Value::Direction(2),
+        text,
+        heap.tuple(vec![]),
+    ];
+    let mut random = 1_usize;
+    for count in 0..60 {
+        let elements = (0..count % 8)
+            .map(|_| {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                keys[(random >> 8) % keys.len()]
+            })
+            .collect::<Vec<_>>();
+        keys.push(heap.tuple(elements.clone()));
+        keys.push(heap.tuple(elements));
+    }
+    // The second time, everything is known.
+    for _ in 0..2 {
+        for left in &keys {
+            let measured = (heap.hash(*left).unwrap(), heap.size(*left).unwrap());
+            assert_eq!(heap.measured(*left), Some(measured));
+            for right in &keys {
+                let equal = heap.py_equals(*left, *right, &mut -1).unwrap();
+                let known = heap.usual_equals(*left, *right);
+                assert!(known.is_none_or(|known| known == equal));
+            }
+        }
+    }
 }

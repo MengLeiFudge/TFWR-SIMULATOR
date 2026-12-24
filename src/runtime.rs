@@ -4,10 +4,12 @@
 use crate::{
     ast::builtin,
     numeric::Duration,
+    run::Patience,
     surface::{Advance, World},
     value::{DroneHandle, Object, Value, ValueError},
     vm::{Host, LEADERBOARD_CODE_TOO_LARGE, Location, Request, Thread, Vm},
 };
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct Failure {
@@ -53,6 +55,8 @@ pub struct Execution<W = World> {
     pub allow_dig: bool,
     pub allow_jump: bool,
     pub has_jumped: bool,
+    pub patience: Option<Arc<Patience>>,
+    abandoned: bool,
     collection_threshold: usize,
     proven_generation: u64,
     phase: phases::PhaseState,
@@ -97,6 +101,8 @@ impl<W: SchedulerWorld> Execution<W> {
             allow_dig,
             allow_jump,
             has_jumped: false,
+            patience: None,
+            abandoned: false,
             collection_threshold: 8192,
             proven_generation: 0,
             phase: Default::default(),
@@ -135,6 +141,8 @@ impl<W: SchedulerWorld> Execution<W> {
             allow_dig,
             allow_jump,
             has_jumped: false,
+            patience: None,
+            abandoned: false,
             collection_threshold: 8192,
             proven_generation: 0,
             phase: Default::default(),
@@ -142,6 +150,28 @@ impl<W: SchedulerWorld> Execution<W> {
             counterfactual: None,
             wall_deadline: None,
             wall_timed_out: false,
+        }
+    }
+    /// The world, VM and main thread of an execution that has not advanced.
+    pub(crate) fn into_unstarted(self) -> Option<(W, Vm, Box<Thread>)> {
+        if self.steps != 0 {
+            return None;
+        }
+        let state = self.states.into_iter().next()??;
+        Some((self.world, self.vm, state))
+    }
+    /// A finished execution, as one that ran elsewhere left it.
+    pub(crate) fn finished(
+        world: W,
+        vm: Vm,
+        slots: usize,
+        global_ops: f64,
+        next_time: Duration,
+    ) -> Self {
+        let states = std::iter::repeat_with(|| None).take(slots).collect();
+        Self {
+            stopped: true,
+            ..Self::from_states(world, vm, states, global_ops, next_time)
         }
     }
     /// Every drone's thread, by drone slot.
@@ -241,6 +271,12 @@ impl<W: SchedulerWorld> Execution<W> {
                 }
                 self.execute(budget, host)?;
                 self.steps = self.steps.wrapping_add(1);
+                if self.wall_timed_out
+                    || self.abandoned
+                    || self.steps.is_multiple_of(256) && self.impatient(host)
+                {
+                    return Ok(Progress::Goal);
+                }
                 self.collect_if_needed()?;
                 Ok(if self.native_fault.is_some() {
                     Progress::Fault
@@ -311,12 +347,13 @@ impl<W: SchedulerWorld> Execution<W> {
             self.schedule.matches(&self.states),
             "schedule rows differ from the threads"
         );
-        let mut rounds: u32 = 0;
+        let mut rounds = 0_u32;
         loop {
             let round = self.vm_round(target, host);
             if !self.commit_round(round, host)? {
                 break;
             }
+            // A loop that takes no time stays in here.
             rounds = rounds.wrapping_add(1);
             if rounds & 15 == 0 {
                 self.collect_if_needed()?;
@@ -328,8 +365,17 @@ impl<W: SchedulerWorld> Execution<W> {
                     break;
                 }
             }
+            if rounds.is_multiple_of(4096) && self.impatient(host) {
+                self.abandoned = true;
+                break;
+            }
         }
         Ok(())
+    }
+    fn impatient(&self, host: &impl Host) -> bool {
+        self.patience
+            .as_ref()
+            .is_some_and(|patience| patience.ends(self.world.now(), host.lines()))
     }
     /// The schedule rows must match `states` on entry; both round functions
     /// keep them current.
@@ -611,8 +657,8 @@ impl<W: SchedulerWorld> Execution<W> {
                         {
                             let copied = self
                                 .vm
-                                .copy_values(&[value])
-                                .map_err(|error| format!("return copy: {error:?}"))?[0];
+                                .copy_result(value)
+                                .map_err(|error| format!("return copy: {error:?}"))?;
                             let waiter = self.states[index].as_mut().unwrap();
                             waiter.awaited = None;
                             waiter.op_count = self.global_ops;
@@ -716,8 +762,8 @@ impl<W: SchedulerWorld> Execution<W> {
                     } else if let Some(result) = handle.return_value {
                         value = self
                             .vm
-                            .copy_values(&[result])
-                            .map_err(|error| format!("wait copy: {error:?}"))?[0];
+                            .copy_result(result)
+                            .map_err(|error| format!("wait copy: {error:?}"))?;
                     } else {
                         state.awaited = Some(handle.id as usize);
                         value = state.active.value;

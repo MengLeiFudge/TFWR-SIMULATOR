@@ -1,7 +1,7 @@
 //! Script values have cheap handles and arena-owned mutable objects. Structural
 //! equality deliberately retains the game's asymmetric sequence rules.
 use crate::{
-    numeric::mono_i32,
+    numeric::{floor, mono_i32},
     script::{RangeIter, ScriptRange, number_compare, number_hash},
 };
 use std::collections::HashMap;
@@ -9,14 +9,20 @@ use std::collections::HashMap;
 mod collections;
 mod copy;
 mod display;
+mod elements;
 mod gc;
 mod names;
+mod namespace;
+mod places;
 #[cfg(test)]
 mod tests;
 pub mod verify;
 pub use copy::{CloneMap, ScopeCloner};
 pub use display::ValueFormatter;
+pub use elements::{Elements, Items};
 pub use gc::{Collection, ScopeRoots};
+pub(crate) use namespace::Flags;
+pub use namespace::{Binding, Namespace};
 
 /// Ordinal search over UTF-16 code units, including unpaired surrogates.
 pub fn contains_utf16(text: &[u16], pattern: &[u16]) -> bool {
@@ -52,8 +58,16 @@ pub struct ObjId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StoreId(pub u32);
 
+/// A script value in one word. Numbers are themselves; every other kind is a
+/// number no arithmetic produces, a NaN whose upper bits name the kind.
+///
+/// `==` compares the words: it is identity, not the script's equality.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Value(u64);
+
+/// What a `Value` is.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Value {
+pub enum Is {
     Null,
     None,
     Number(f64),
@@ -69,40 +83,153 @@ pub enum Value {
     Ground {
         index: u32,
         variant: u32,
-        name_hash: i32,
     },
     Object(ObjId),
     Unassigned,
 }
 
+/// Values from here on are not numbers. The processor's own NaN is below.
+const KINDS: u64 = 0xFFF9 << 48;
+const PLAIN: u64 = 0xFFF9 << 48;
+const CHAR: u64 = PLAIN | 1 << 32;
+const BOOL: u64 = 0xFFFA << 48;
+const NONE: u64 = 0xFFFB << 48;
+const DIRECTION: u64 = 0xFFFC << 48;
+const RESOURCE: u64 = 0xFFFD << 48;
+const GROUND: u64 = 0xFFFE << 48;
+const OBJECT: u64 = 0xFFFF << 48;
+
+/// Constructors are named after the kinds they make.
+#[allow(non_snake_case, non_upper_case_globals)]
 impl Value {
-    pub fn ground(index: u32, variant: u32, name: &str) -> Self {
-        Self::Ground {
-            index,
-            variant,
-            name_hash: string_hash_units(name.encode_utf16()),
+    pub const Null: Self = Self(PLAIN);
+    pub const None: Self = Self(NONE);
+    pub const Unassigned: Self = Self(PLAIN | 1);
+    /// `number` must be a result of arithmetic or go through `canonical`.
+    #[inline(always)]
+    pub fn Number(number: f64) -> Self {
+        debug_assert!(number.to_bits() < KINDS);
+        Self(number.to_bits())
+    }
+    #[inline(always)]
+    pub fn Bool(truth: bool) -> Self {
+        Self(BOOL | truth as u64)
+    }
+    #[inline(always)]
+    pub fn Char(unit: u16) -> Self {
+        Self(CHAR | unit as u64)
+    }
+    #[inline(always)]
+    pub fn Direction(direction: u8) -> Self {
+        Self(DIRECTION | direction as u64)
+    }
+    #[inline(always)]
+    pub fn Resource(category: u8, index: u32) -> Self {
+        Self(RESOURCE | (category as u64) << 32 | index as u64)
+    }
+    #[inline(always)]
+    pub fn Object(id: ObjId) -> Self {
+        Self(OBJECT | id.0 as u64)
+    }
+    /// A ground. Scripts hash it by its name: see `Heap::ground`.
+    fn Ground(index: u32, variant: u32) -> Self {
+        assert!(index < 1 << 16, "ground index");
+        Self(GROUND | (index as u64) << 32 | variant as u64)
+    }
+}
+
+impl Value {
+    /// Reduces a number from outside to one `Number` accepts. Only NaNs that
+    /// no arithmetic makes from others change.
+    pub fn canonical(number: f64) -> f64 {
+        if number.to_bits() >= KINDS {
+            f64::NAN.copysign(number)
+        } else {
+            number
         }
     }
-    pub fn resource(self) -> Option<(u8, u32)> {
-        match self {
-            Self::Resource { category, index } => Some((category, index)),
-            Self::Ground { index, .. } => Some((2, index)),
-            _ => None,
+    #[inline(always)]
+    pub fn kind(self) -> Is {
+        if self.0 < KINDS {
+            return Is::Number(f64::from_bits(self.0));
+        }
+        match self.0 & KINDS_MASK {
+            BOOL => Is::Bool(self.0 & 1 != 0),
+            NONE => Is::None,
+            DIRECTION => Is::Direction(self.0 as u8),
+            RESOURCE => Is::Resource {
+                category: (self.0 >> 32) as u8,
+                index: self.0 as u32,
+            },
+            GROUND => Is::Ground {
+                index: (self.0 >> 32) as u32 & 0xFFFF,
+                variant: self.0 as u32,
+            },
+            OBJECT => Is::Object(ObjId(self.0 as u32)),
+            _ => match self {
+                Self::Null => Is::Null,
+                Self::Unassigned => Is::Unassigned,
+                _ => Is::Char(self.0 as u16),
+            },
         }
     }
-    pub fn number(self) -> Option<f64> {
-        match self {
-            Self::Number(x) => Some(x),
-            Self::Bool(x) => Some(f64::from(x)),
-            _ => None,
-        }
-    }
-    pub fn object(self) -> Option<ObjId> {
-        if let Self::Object(id) = self {
-            Some(id)
+    /// The number, if this is one. A bool is not.
+    #[inline(always)]
+    pub fn plain_number(self) -> Option<f64> {
+        if self.0 < KINDS {
+            Some(f64::from_bits(self.0))
         } else {
             None
         }
+    }
+    /// Whether two values are equal to a script when that is certain without
+    /// a heap: identity decides unless one is an object, a character, a
+    /// ground or unassigned, or they mix a number and a bool. Such a
+    /// comparison is one step. Numbers must be compared as such.
+    #[inline(always)]
+    pub(crate) fn plain_equals(self, other: Self) -> Option<bool> {
+        let fixed = |value: Self| (NONE..GROUND).contains(&value.0);
+        let simple = |value: Self| value.0 < KINDS || (BOOL..GROUND).contains(&value.0);
+        let bools = (BOOL..NONE).contains(&self.0) && (BOOL..NONE).contains(&other.0);
+        if fixed(other) && simple(self) || fixed(self) && simple(other) || bools {
+            Some(self == other)
+        } else {
+            None
+        }
+    }
+    /// The word itself, which tells values apart.
+    pub(crate) fn word(self) -> u64 {
+        self.0
+    }
+    #[inline]
+    pub fn resource(self) -> Option<(u8, u32)> {
+        match self.kind() {
+            Is::Resource { category, index } => Some((category, index)),
+            Is::Ground { index, .. } => Some((2, index)),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    pub fn number(self) -> Option<f64> {
+        match self.kind() {
+            Is::Number(x) => Some(x),
+            Is::Bool(x) => Some(f64::from(x)),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    pub fn object(self) -> Option<ObjId> {
+        if self.0 >= OBJECT {
+            Some(ObjId(self.0 as u32))
+        } else {
+            None
+        }
+    }
+}
+const KINDS_MASK: u64 = 0xFFFF << 48;
+impl std::fmt::Debug for Value {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.kind().fmt(formatter)
     }
 }
 
@@ -131,7 +258,7 @@ pub struct Costed {
 
 #[derive(Clone, Debug)]
 pub enum Implementation {
-    Script { module: u32, node: usize },
+    Script { module: u32, node: u32 },
     Builtin { index: u16 },
 }
 #[derive(Clone, Debug)]
@@ -156,20 +283,6 @@ pub struct DroneHandle {
     pub return_value: Option<Value>,
 }
 
-#[derive(Clone, Debug)]
-/// A namespace field. Its name is the interned symbol: `Heap::symbol_name`.
-pub struct Binding {
-    pub symbol: u32,
-    pub value: Value,
-    pub is_static: bool,
-}
-#[derive(Clone, Debug, Default)]
-pub struct Namespace {
-    pub fields: Vec<Binding>,
-    index: std::rc::Rc<HashMap<u32, usize, std::hash::BuildHasherDefault<names::SymbolHasher>>>,
-    pub version: u32,
-}
-
 /// A table slot index stored as index + 1, so a link fits in 4 bytes:
 /// `Option<Slot>` where `Option<usize>` takes 16.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,21 +302,70 @@ impl Slot {
         (self.0.get() - 1) as usize
     }
 }
-#[derive(Clone, Debug)]
+/// The hash of a key, which is not negative, stored as hash + 1, so an entry
+/// that may be free takes no more room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyHash(std::num::NonZeroU32);
+impl KeyHash {
+    #[inline(always)]
+    fn new(hash: i32) -> Self {
+        debug_assert!(hash >= 0);
+        Self(std::num::NonZeroU32::MIN.saturating_add(hash as u32))
+    }
+    #[inline(always)]
+    fn get(self) -> i32 {
+        (self.0.get() - 1) as i32
+    }
+}
+#[derive(Clone, Copy, Debug)]
 pub struct Entry {
     pub key: Value,
     pub value: Value,
-    hash: i32,
+    hash: KeyHash,
     next: Option<Slot>,
+}
+/// What a slot of a table has: an entry, or the slot that was free before it
+/// if it is free.
+#[derive(Clone, Copy, Debug)]
+enum Seat {
+    Taken(Entry),
+    Free(Option<Slot>),
+}
+impl Seat {
+    #[inline]
+    fn entry(&self) -> Option<&Entry> {
+        match self {
+            Self::Taken(entry) => Some(entry),
+            Self::Free(_) => None,
+        }
+    }
+    #[inline]
+    fn entry_mut(&mut self) -> Option<&mut Entry> {
+        match self {
+            Self::Taken(entry) => Some(entry),
+            Self::Free(_) => None,
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Table {
-    entries: Vec<Option<Entry>>,
-    buckets: Vec<Option<Slot>>,
-    free: Vec<usize>,
-    pub count: usize,
+    slots: Vec<Seat>,
+    buckets: Box<[Option<Slot>]>,
+    /// The slot that became free last, and how many are free.
+    free: Option<Slot>,
+    vacant: u32,
     pub version: u32,
+    /// `HASHED`, or what says which bucket is a key's own (see `places`).
+    first: u16,
+    width: u8,
     is_set: bool,
+}
+
+impl Table {
+    /// How many words its slots and buckets take.
+    fn extent(&self) -> usize {
+        3 * self.slots.len() + self.buckets.len() / 2
+    }
 }
 
 /// Owned, versioned table state. Indices are engine slots, never pointers.
@@ -238,31 +400,39 @@ impl Heap {
         self.stores.get(id.0 as usize).is_some_and(Option::is_some)
     }
     pub fn is_live_value(&self, value: Value) -> bool {
-        value
-            .object()
-            .is_none_or(|id| self.objects.get(id.0 as usize).is_some_and(Option::is_some))
+        value.object().is_none_or(|id| {
+            let slot = self.slots.get(id.0 as usize);
+            slot.is_some_and(|slot| *slot != Room::Free)
+        })
     }
     pub fn table_snapshot_v1(&self, value: Value) -> Result<TableSnapshotV1> {
         let Some(Object::Dict(table) | Object::Set(table)) = self.get(value) else {
             return Err(ValueError::new("invalid_table_snapshot"));
         };
+        let hashed;
+        let table = if table.is_hashed() {
+            table
+        } else {
+            hashed = table.hashed();
+            &hashed
+        };
         Ok(TableSnapshotV1 {
             format_version: 1,
             entries: table
-                .entries
+                .slots
                 .iter()
-                .map(|e| {
-                    e.as_ref().map(|e| TableEntryV1 {
+                .map(|seat| {
+                    seat.entry().map(|e| TableEntryV1 {
                         key: e.key,
                         value: e.value,
-                        hash: e.hash,
+                        hash: e.hash.get(),
                         next: e.next.map(Slot::index),
                     })
                 })
                 .collect(),
             buckets: table.buckets.iter().map(|b| b.map(Slot::index)).collect(),
-            free: table.free.clone(),
-            count: table.count,
+            free: table.free_slots(),
+            count: table.count(),
             version: table.version,
             is_set: table.is_set,
         })
@@ -325,27 +495,35 @@ impl Heap {
         else {
             return Err(invalid());
         };
+        let mut slots: Vec<_> = state
+            .entries
+            .into_iter()
+            .map(|e| match e {
+                Some(e) => Seat::Taken(Entry {
+                    key: e.key,
+                    value: e.value,
+                    hash: KeyHash::new(e.hash),
+                    next: e.next.map(Slot::new),
+                }),
+                None => Seat::Free(None),
+            })
+            .collect();
+        let mut free = None;
+        for &index in &state.free {
+            slots[index] = Seat::Free(free.replace(Slot::new(index)));
+        }
         *destination = Table {
-            entries: state
-                .entries
-                .into_iter()
-                .map(|e| {
-                    e.map(|e| Entry {
-                        key: e.key,
-                        value: e.value,
-                        hash: e.hash,
-                        next: e.next.map(Slot::new),
-                    })
-                })
-                .collect(),
+            slots,
             buckets: state
                 .buckets
                 .into_iter()
                 .map(|b| b.map(Slot::new))
                 .collect(),
-            free: state.free,
-            count: state.count,
+            free,
+            vacant: state.free.len() as u32,
             version: state.version,
+            first: places::HASHED,
+            width: 0,
             is_set: state.is_set,
         };
         Ok(())
@@ -359,8 +537,7 @@ impl Heap {
             format_version: 1,
             version: store.version,
             fields: store
-                .fields
-                .iter()
+                .fields()
                 .map(|b| (self.symbol_name(b.symbol).to_owned(), b.value, b.is_static))
                 .collect(),
         })
@@ -377,19 +554,12 @@ impl Heap {
         {
             return Err(ValueError::new("invalid_namespace_snapshot"));
         }
-        let mut store = Namespace {
-            version: state.version,
-            ..Default::default()
-        };
+        let mut store = Namespace::default();
         for (name, value, is_static) in state.fields {
             let symbol = self.symbol(&name);
-            std::rc::Rc::make_mut(&mut store.index).insert(symbol, store.fields.len());
-            store.fields.push(Binding {
-                symbol,
-                value,
-                is_static,
-            });
+            store.add(symbol, 0, value, Flags::new(is_static, 0));
         }
+        store.version = state.version;
         self.stores[id.0 as usize] = Some(store);
         Ok(())
     }
@@ -398,8 +568,8 @@ impl Heap {
 #[derive(Clone, Debug)]
 pub enum Object {
     Text(Vec<u16>),
-    List(Vec<Value>),
-    Tuple(Vec<Value>),
+    List(Items),
+    Tuple(Elements),
     Sequence(Vec<Value>),
     Range(ScriptRange),
     Dict(Table),
@@ -413,6 +583,29 @@ pub enum Object {
     Module(Module),
     Drone(DroneHandle),
 }
+impl Object {
+    /// The elements of a list, a tuple or an internal sequence.
+    #[inline]
+    pub fn elements(&self) -> Option<&[Value]> {
+        match self {
+            Self::List(elements) => Some(elements),
+            Self::Sequence(elements) => Some(elements),
+            Self::Tuple(elements) => Some(elements),
+            _ => None,
+        }
+    }
+    /// Roughly how many words of memory of its own it has, apart from names.
+    #[inline]
+    fn extent(&self) -> usize {
+        match self {
+            Self::List(Items::Many(elements)) | Self::Sequence(elements) => elements.len(),
+            Self::Tuple(elements) if elements.apart() => elements.len(),
+            Self::Dict(table) | Self::Set(table) => table.extent(),
+            Self::Text(units) => units.len() / 4,
+            _ => 0,
+        }
+    }
+}
 
 /// Resource identity is session-local; ground variants retain wrapper identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -423,13 +616,13 @@ pub struct ResourceHashKey {
 }
 impl ResourceHashKey {
     pub fn of(value: Value) -> Option<Self> {
-        match value {
-            Value::Resource { category, index } => Some(Self {
+        match value.kind() {
+            Is::Resource { category, index } => Some(Self {
                 category,
                 index,
                 variant: 0,
             }),
-            Value::Ground { index, variant, .. } => Some(Self {
+            Is::Ground { index, variant } => Some(Self {
                 category: 2,
                 index,
                 variant,
@@ -451,9 +644,7 @@ mod native_hash_tests {
     fn exact_table_hydration_keeps_collisions_capacity_and_free_stack() {
         let mut heap = Heap::new();
         let dict = heap.dict_with_capacity(17);
-        let keys: Vec<_> = (0..4)
-            .map(|index| Value::Resource { category: 1, index })
-            .collect();
+        let keys: Vec<_> = (0..4).map(|index| Value::Resource(1, index)).collect();
         for key in &keys {
             heap.set_resource_hashes(
                 ResourceHashKey::of(*key).unwrap(),
@@ -519,7 +710,7 @@ mod native_hash_tests {
         let state = heap.namespace_snapshot_v1(store).unwrap();
         assert_eq!(state.version, 39);
         assert_eq!(heap.store_get(store, "self"), Some((module, true)));
-        assert_eq!(heap.symbol_name(heap.store(store).fields[1].symbol), "last");
+        assert_eq!(heap.symbol_name(heap.store(store).field(1).symbol), "last");
         let mut bad = state.clone();
         bad.fields.push(bad.fields[0].clone());
         assert!(heap.import_namespace_v1(store, bad).is_err());
@@ -529,7 +720,7 @@ mod native_hash_tests {
     fn native_resource_hashes_cover_kinds_variants_and_tuple_collisions() {
         let mut heap = Heap::new();
         for category in 0..6 {
-            let value = Value::Resource { category, index: 5 };
+            let value = Value::Resource(category, 5);
             heap.set_resource_hashes(
                 ResourceHashKey::of(value).unwrap(),
                 ResourceHashes {
@@ -541,8 +732,8 @@ mod native_hash_tests {
             assert_eq!(heap.hash(value).unwrap(), 73);
             assert_eq!(heap.clr_hash(value).unwrap(), -91);
         }
-        let a = Value::ground(8, 1, "stone");
-        let b = Value::ground(8, 2, "stone");
+        let a = heap.ground(8, 1, "stone");
+        let b = heap.ground(8, 2, "stone");
         for value in [a, b] {
             heap.set_resource_hashes(
                 ResourceHashKey::of(value).unwrap(),
@@ -568,10 +759,7 @@ mod native_hash_tests {
             .is_err()
         );
         assert_eq!(heap.hash(a).unwrap(), 42);
-        let other = Value::Resource {
-            category: 0,
-            index: 6,
-        };
+        let other = Value::Resource(0, 6);
         assert_eq!(heap.hash(other).unwrap(), 6);
     }
 }
@@ -579,24 +767,102 @@ mod native_hash_tests {
 #[derive(Debug)]
 enum HeapObject {
     Owned(Object),
-    // Only scalar leaves can be shared. They have no outgoing GC edges.
+    /// Shared by copies that are leaves (see `Heap::is_leaf`).
     Shared(std::rc::Rc<Object>),
+    /// Shared by handle (see `Sharing`), and written to since.
+    Split(Box<Split>),
+}
+/// A frozen object that some drones have written to. Those see their own
+/// version of it, by `Heap::space`; all others see what was frozen.
+#[derive(Debug)]
+struct Split {
+    /// The first writer and its version.
+    space: u32,
+    own: Object,
+    base: Object,
+    /// Those of other writers, ordered by space.
+    more: Vec<(u32, Object)>,
+}
+impl Split {
+    #[inline]
+    fn view(&self, space: u32) -> &Object {
+        if self.space == space {
+            &self.own
+        } else {
+            self.find(space).unwrap_or(&self.base)
+        }
+    }
+    #[cold]
+    fn find(&self, space: u32) -> Option<&Object> {
+        self.place(space).ok().map(|place| &self.more[place].1)
+    }
+    fn place(&self, space: u32) -> std::result::Result<usize, usize> {
+        self.more.binary_search_by_key(&space, |(owner, _)| *owner)
+    }
+    fn spaces(&self) -> impl Iterator<Item = u32> + '_ {
+        [self.space]
+            .into_iter()
+            .chain(self.more.iter().map(|(space, _)| *space))
+    }
+    fn is_owned(&self, space: u32) -> bool {
+        self.space == space || self.find(space).is_some()
+    }
+}
+
+// An object is no more than a cache line, and an entry of a table is small.
+const _: () = assert!(size_of::<Option<HeapObject>>() == 64);
+const _: () = assert!(size_of::<Seat>() == 24);
+
+/// Whether a slot holds an object, and whether that has memory of its own. A
+/// dead object that has none stays where it is until the slot is used again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    Free,
+    Plain,
+    Owner,
+}
+#[inline(always)]
+fn room(object: &Object) -> Room {
+    match object {
+        Object::List(Items::Few(_)) | Object::Range(_) | Object::Drone(_) => Room::Plain,
+        Object::Tuple(elements) if !elements.apart() => Room::Plain,
+        _ => Room::Owner,
+    }
+}
+impl HeapObject {
+    #[inline(always)]
+    fn room(&self) -> Room {
+        match self {
+            Self::Owned(object) => room(object),
+            _ => Room::Owner,
+        }
+    }
 }
 
 #[derive(Default, Debug)]
 pub struct Heap {
     objects: Vec<Option<HeapObject>>,
+    slots: Vec<Room>,
+    /// Whether there are copies of tuples that do not have all elements yet.
+    partial: bool,
     stores: Vec<Option<Namespace>>,
     object_generations: Vec<u32>,
     store_generations: Vec<u32>,
     free_objects: Vec<ObjId>,
     free_stores: Vec<StoreId>,
     allocations_since_collection: usize,
+    /// Words of the containers and texts among them, when they were made.
+    words_since_collection: usize,
     // Keep the default heap footprint to one optional pointer.
     #[allow(clippy::box_collection)]
     resource_hashes: Option<Box<HashMap<ResourceHashKey, ResourceHashes>>>,
     symbols: Symbols,
     sharing: Option<Box<Sharing>>,
+    /// The drone whose objects are being used, for `HeapObject::Split`.
+    pub(crate) space: u32,
+    /// The spaces of all running drones, for the collector. While there are
+    /// none it keeps every version of an object.
+    pub(crate) living: Vec<u32>,
 }
 
 /// Optimistic sharing for deep copies.
@@ -606,9 +872,13 @@ pub struct Heap {
 /// iteration read only contents, and no script can compare list, tuple, dict
 /// or set handles. So while sharing is on, a copy returns such a container
 /// itself and marks it frozen. Every write reaches an object through
-/// `Heap::get_mut`, which records a write to a frozen object as a violation.
-/// The run that sees one is no longer exact: the caller discards it, bans
-/// the frozen object's allocation site, and runs the seed again.
+/// `Heap::get_mut`, which notices one to a frozen object.
+///
+/// Where the heap knows whose objects are being used (`split`), the writer
+/// gets its own version of the object (`HeapObject::Split`). Otherwise the
+/// write is a violation: the run is no longer exact, and the caller discards
+/// it and runs the seed again. Either way the object's allocation site is
+/// banned: later copies of what is allocated there are real.
 #[derive(Debug, Default)]
 pub struct Sharing {
     /// Allocation sites whose objects are never shared.
@@ -618,13 +888,82 @@ pub struct Sharing {
     /// The site recorded for objects allocated from now on, shifted left
     /// past the flags.
     site: u32,
-    /// Per object: its allocation site, shifted left past FROZEN and PRIVATE.
+    /// Per object: its allocation site, shifted left past the flags.
     marks: Vec<u32>,
+    split: bool,
+    /// Per object: two frozen containers that hold it, or `NOBODY`. The
+    /// others are in `more`.
+    holders: Vec<[ObjId; 2]>,
+    more: crate::fxhash::FxHashMap<ObjId, Vec<ObjId>>,
+    /// Per `TWIN` object: the frozen object that its copies refer to, or
+    /// `NOBODY` when that is gone.
+    twins: Vec<ObjId>,
+    /// The objects that have one.
+    twinned: Vec<ObjId>,
+    /// Copies are for a drone that may hold some of the objects already, so
+    /// it must get others.
+    real: bool,
+    /// Results that drones left behind, and the spaces that share them.
+    given: crate::fxhash::FxHashSet<(ObjId, u32)>,
+    /// What is shared for each result of a space's drone; `NOBODY` when
+    /// nothing can be.
+    results: crate::fxhash::FxHashMap<(ObjId, u32), ObjId>,
+    /// The shared counterparts of the parts of such a result.
+    parts: copy::ObjectCopies,
+    /// The number of the current group of copies. It starts again at some
+    /// point, which only makes a count too low.
+    group: u8,
+    /// Per `QUIET` object: how many groups have a real copy of it, and the
+    /// last of them.
+    groups: Vec<(u8, u8)>,
+    /// Containers in the containers being looked at, and their places.
+    nested: Vec<(u32, ObjId)>,
+    /// Whether there may be objects that are `TRACED`.
+    traced: bool,
+    /// The space that `views` is about.
+    viewer: Option<u32>,
+    /// `TOUCHED` objects: themselves if that space sees all they reach as it
+    /// was frozen, or `NOBODY`.
+    views: copy::ObjectCopies,
 }
+const NOBODY: ObjId = ObjId(u32::MAX);
 const FROZEN: u32 = 1;
-/// Known not to be shareable for as long as it lives.
+/// Written to after it was made, or known not to be shareable. Copies are
+/// real, the first at least.
 const PRIVATE: u32 = 2;
-const SITE_SHIFT: u32 = 2;
+/// Copies refer to this frozen object's twin, if there still is one: the
+/// object cannot be shared itself, or would be laid out differently.
+const TWIN: u32 = 4;
+/// This frozen object, or one it reaches, has versions of its own for some
+/// spaces.
+const TOUCHED: u32 = 8;
+/// Held by more than two frozen containers.
+const HELD: u32 = 16;
+/// Part of a drone's result. Others share it with the whole result only, so
+/// none ever gets it twice.
+const RESULT: u32 = 32;
+/// A tuple that reaches nothing a script can write to. Copies are the tuple
+/// itself: unlike a list, not even printing it tells them apart.
+const CONSTANT: u32 = 64;
+/// Not written to since a group of copies had a real one of it.
+const QUIET: u32 = 128;
+/// Holds nothing but values that copies return unchanged, and is laid out as
+/// a copy would be. Nobody has to look into it to copy or share it.
+const LEAF: u32 = 512;
+/// A leaf without any object in it.
+const BARE: u32 = 1024;
+/// So many of these groups that an object is unlikely to be written to again,
+/// nor its copies: more than there are drones that begin together.
+const ENOUGH_GROUPS: u8 = 40;
+/// So many of these groups that a part of a result gets a twin.
+const FEW_GROUPS: u8 = 4;
+/// A real copy of an object that was `PRIVATE`, and not written to yet.
+const COPY: u32 = 256;
+/// A tuple that reaches something a script can write to: never a `CONSTANT`.
+const VARIABLE: u32 = 2048;
+/// A `RESULT` whose holders are known, and those of all it reaches.
+const TRACED: u32 = 4096;
+const SITE_SHIFT: u32 = 13;
 
 impl Sharing {
     pub fn new(banned: crate::fxhash::FxHashSet<u32>) -> Self {
@@ -634,28 +973,208 @@ impl Sharing {
         }
     }
     /// Records `site` (any number; 0 is "unknown") for the objects that are
-    /// allocated next. Sites are kept to 30 bits, which only merges sites.
+    /// allocated next. Sites are kept to 19 bits, which only merges sites.
     #[inline]
     pub fn set_site(&mut self, site: u32) {
         self.site = site << SITE_SHIFT;
     }
     #[inline]
-    fn born(&mut self, index: usize) {
-        if index >= self.marks.len() {
-            self.marks
-                .resize((index + 1).max(self.marks.len() * 2), PRIVATE);
-        }
+    fn born(&mut self, object: ObjId) {
         // Only containers built from literals are shared. Others, such as a
         // builtin's result, are often written right after they are made.
-        self.marks[index] = if self.site == 0 { PRIVATE } else { self.site };
+        let mark = if self.site == 0 { PRIVATE } else { self.site };
+        self.mark_new(object, mark);
     }
     #[inline]
-    fn write(&mut self, index: usize) {
+    fn mark_new(&mut self, object: ObjId, mark: u32) {
+        let index = object.0 as usize;
+        if let Some(known) = self.marks.get_mut(index) {
+            *known = mark;
+        } else {
+            let len = (index + 1).max(self.marks.len() * 2);
+            self.marks.resize(len, PRIVATE);
+            self.holders.resize(len, [NOBODY; 2]);
+            self.marks[index] = mark;
+        }
+    }
+    /// The mark of a new object that counts as allocated where the one with
+    /// `mark` was.
+    #[inline]
+    fn mark_like(&self, mark: u32) -> u32 {
+        let site = if self.split {
+            mark >> SITE_SHIFT << SITE_SHIFT
+        } else {
+            self.site
+        };
+        if site == 0 {
+            PRIVATE
+        } else if self.split && mark & PRIVATE != 0 {
+            site | COPY
+        } else {
+            site
+        }
+    }
+    /// The twin of a frozen object, if it still has one.
+    #[inline]
+    fn twin(&self, object: ObjId) -> Option<ObjId> {
+        let index = object.0 as usize;
+        if self.marks[index] & TWIN == 0 {
+            return None;
+        }
+        Some(self.twins[index]).filter(|twin| *twin != NOBODY)
+    }
+    fn set_twin(&mut self, object: ObjId, twin: ObjId) {
+        let index = object.0 as usize;
+        if index >= self.twins.len() {
+            self.twins.resize(self.marks.len(), NOBODY);
+        }
+        self.twins[index] = twin;
+        self.twinned.push(object);
+        self.marks[index] |= TWIN;
+    }
+    /// What copies refer to in place of an object, if a look at its marks is
+    /// enough to tell.
+    #[inline]
+    fn stand_in(&self, object: ObjId) -> Option<ObjId> {
+        let mark = self.marks[object.0 as usize];
+        if mark & CONSTANT != 0 {
+            return Some(object);
+        }
+        // Whoever has touched it may see something else in it.
+        if self.real || mark & (FROZEN | TOUCHED) != FROZEN {
+            return None;
+        }
+        match mark & (TWIN | RESULT) {
+            0 => Some(object),
+            RESULT => None,
+            _ => self.twin(object),
+        }
+    }
+    /// Whether an object is one that was written to, or a part of a result,
+    /// and has not been copied often enough since for others to share it.
+    /// Notes that it is copied.
+    #[inline]
+    fn is_new(&mut self, object: ObjId) -> bool {
+        let index = object.0 as usize;
+        let mark = self.marks[index];
+        let enough = match mark & (RESULT | PRIVATE) {
+            0 => return false,
+            // What was written to while it was made may never be again.
+            PRIVATE => ENOUGH_GROUPS,
+            // Most are not passed on often enough for a twin to be worth it.
+            _ => FEW_GROUPS,
+        };
+        if index >= self.groups.len() {
+            self.groups.resize(self.marks.len(), (0, 0));
+        }
+        let groups = &mut self.groups[index];
+        // The answer must not change within a group.
+        let before = match *groups {
+            _ if mark & QUIET == 0 => 0,
+            (count, last) => count - u8::from(last == self.group),
+        };
+        if before >= enough {
+            return false;
+        }
+        if self.split {
+            *groups = (before + 1, self.group);
+            self.marks[index] = mark | QUIET;
+        }
+        true
+    }
+    /// Makes an object a part of a result. Results are only shared whole, so
+    /// nobody asks what holds a part.
+    fn share(&mut self, object: ObjId) {
+        self.freeze(object);
+        let mark = &mut self.marks[object.0 as usize];
+        *mark = (*mark | RESULT) & !PRIVATE;
+    }
+    /// The same for a leaf with this mark that nobody has yet.
+    #[inline]
+    fn share_leaf(&mut self, leaf: ObjId, mark: u32) {
+        self.parts.insert(leaf, leaf);
+        self.marks[leaf.0 as usize] = mark & !(HELD | PRIVATE) | FROZEN | RESULT;
+        self.holders[leaf.0 as usize] = [NOBODY; 2];
+    }
+    /// Marks an object as `FROZEN`. Nothing holds it if it was not before.
+    fn freeze(&mut self, object: ObjId) {
+        let mark = &mut self.marks[object.0 as usize];
+        if *mark & FROZEN == 0 {
+            *mark = (*mark & !HELD) | FROZEN;
+            self.holders[object.0 as usize] = [NOBODY; 2];
+        }
+    }
+    /// Notes that frozen `container` holds frozen `object`.
+    fn hold(&mut self, object: ObjId, container: ObjId) {
+        let index = object.0 as usize;
+        let holders = &mut self.holders[index];
+        if !holders.contains(&container) {
+            if let Some(free) = holders.iter_mut().find(|holder| **holder == NOBODY) {
+                *free = container;
+            } else {
+                let more = self.more.entry(object).or_default();
+                if self.marks[index] & HELD == 0 {
+                    // They held what was in this slot before.
+                    more.clear();
+                    self.marks[index] |= HELD;
+                }
+                if more.last() != Some(&container) {
+                    more.push(container);
+                }
+            }
+        }
+        if self.marks[index] & TOUCHED != 0 {
+            self.touch(container);
+        }
+    }
+    #[inline]
+    fn is_touched(&self, object: ObjId) -> bool {
+        self.marks[object.0 as usize] & (FROZEN | TOUCHED) == FROZEN | TOUCHED
+    }
+    /// Marks an object and everything that reaches it as `TOUCHED`.
+    fn touch(&mut self, object: ObjId) {
+        // Mostly nothing holds it.
+        let (mut next, mut pending) = (Some(object), vec![]);
+        while let Some(object) = next {
+            let mark = &mut self.marks[object.0 as usize];
+            if *mark & TOUCHED == 0 {
+                *mark |= TOUCHED;
+                let holders = self.holders[object.0 as usize];
+                pending.extend(holders.iter().filter(|holder| **holder != NOBODY));
+                if *mark & HELD != 0
+                    && let Some(more) = self.more.get(&object)
+                {
+                    pending.extend(more);
+                }
+            }
+            next = pending.pop();
+        }
+    }
+    /// Notes a write. True when the writer needs its own version.
+    #[inline]
+    fn write(&mut self, index: usize) -> bool {
         if let Some(mark) = self.marks.get_mut(index) {
             if *mark & FROZEN != 0 {
+                if self.split {
+                    return true;
+                }
                 self.violation.get_or_insert(*mark >> SITE_SHIFT);
             }
-            *mark = (*mark & !FROZEN) | PRIVATE;
+            let copy = *mark & COPY != 0;
+            *mark = (*mark & !(FROZEN | QUIET | COPY | LEAF | BARE)) | PRIVATE;
+            if copy {
+                self.ban(index);
+            }
+        }
+        false
+    }
+    /// Copies of what is allocated where this object was are likely to be
+    /// written to.
+    #[cold]
+    fn ban(&mut self, index: usize) {
+        let site = self.marks[index] >> SITE_SHIFT;
+        if site != 0 {
+            self.banned.insert(site);
         }
     }
 }
@@ -665,7 +1184,10 @@ impl Sharing {
 #[derive(Default, Debug)]
 pub struct Symbols {
     numbers: HashMap<String, u32, std::hash::BuildHasherDefault<names::NameHasher>>,
-    names: Vec<Box<str>>,
+    names: Vec<std::rc::Rc<str>>,
+    /// Script hashes of ground names by ground index. They are kept with the
+    /// names, because code that later runs use again has grounds in it.
+    ground_hashes: Vec<i32>,
 }
 
 pub enum Utf16<'a> {
@@ -705,6 +1227,30 @@ pub struct ValueIterator {
     pub end: i32,
 }
 
+impl ValueIterator {
+    /// Iterates over a range that has no object.
+    #[inline]
+    pub(crate) fn range(start: f64, end: f64, step: f64) -> Result<Self> {
+        let range = ScriptRange::new(start, end, step)
+            .map_err(|_| ValueError::new("error_zero_step_size"))?;
+        Ok(Self {
+            source: Value::Null,
+            index: -1,
+            kind: IterKind::Range(range.iter()),
+            start: -1,
+            end: -1,
+        })
+    }
+    /// The next number of a range iterator; None for any other iterator.
+    #[inline(always)]
+    pub(crate) fn next_in_range(&mut self) -> Option<Option<f64>> {
+        match &mut self.kind {
+            IterKind::Range(range) => Some(range.next()),
+            _ => None,
+        }
+    }
+}
+
 impl Heap {
     pub fn new() -> Self {
         Self::default()
@@ -714,31 +1260,69 @@ impl Heap {
     }
     fn alloc_slot(&mut self, object: HeapObject) -> Value {
         self.allocations_since_collection += 1;
-        let id = if let Some(id) = self.free_objects.pop() {
-            self.object_generations[id.0 as usize] = self.object_generations[id.0 as usize]
-                .checked_add(1)
-                .expect("object identity exhausted");
-            self.objects[id.0 as usize] = Some(object);
-            id
-        } else {
-            let id = ObjId(self.objects.len() as u32);
-            self.objects.push(Some(object));
-            self.object_generations.push(0);
-            id
-        };
+        let slot = object.room();
+        if slot == Room::Owner
+            && let HeapObject::Owned(object) = &object
+        {
+            self.words_since_collection += object.extent();
+        }
+        let id = self.give_slot(object, slot);
         if let Some(sharing) = &mut self.sharing {
-            sharing.born(id.0 as usize);
+            sharing.born(id);
         }
         Value::Object(id)
+    }
+    /// Gives an object a slot. `slot` says what it is.
+    #[inline]
+    fn give_slot(&mut self, object: HeapObject, slot: Room) -> ObjId {
+        let Some(id) = self.free_objects.pop() else {
+            let id = ObjId(self.objects.len() as u32);
+            self.objects.push(Some(object));
+            self.slots.push(slot);
+            self.object_generations.push(0);
+            return id;
+        };
+        // Nothing to drop: what is still there has no memory of its own.
+        // Asking it would mean to wait for a slot that is seldom at hand.
+        let dead = self.objects[id.0 as usize].replace(object);
+        debug_assert!(dead.as_ref().is_none_or(|dead| dead.room() == Room::Plain));
+        std::mem::forget(dead);
+        self.slots[id.0 as usize] = slot;
+        id
+    }
+    /// The value of a ground.
+    pub fn ground(&mut self, index: u32, variant: u32, name: &str) -> Value {
+        let slot = index as usize;
+        let hashes = &mut self.symbols.ground_hashes;
+        if hashes.get(slot).is_none_or(|hash| *hash == 0) {
+            if hashes.len() <= slot {
+                hashes.resize(slot + 1, 0);
+            }
+            hashes[slot] = string_hash_units(name.encode_utf16());
+        }
+        Value::Ground(index, variant)
     }
     /// Turns optimistic sharing on for a new run (see `Sharing`).
     pub fn enable_sharing(&mut self, mut sharing: Sharing) {
         // Objects that already exist are never shared.
         sharing.marks = vec![PRIVATE; self.objects.len()];
+        sharing.holders = vec![[NOBODY; 2]; self.objects.len()];
         self.sharing = Some(Box::new(sharing));
     }
     pub fn sharing(&self) -> Option<&Sharing> {
         self.sharing.as_deref()
+    }
+    /// Lets drones write to frozen objects. `space` must then always be right.
+    pub(crate) fn split_sharing(&mut self) {
+        if let Some(sharing) = &mut self.sharing {
+            sharing.split = true;
+        }
+    }
+    /// Makes the copies that follow real, or stops doing that.
+    pub(crate) fn share_nothing(&mut self, real: bool) {
+        if let Some(sharing) = &mut self.sharing {
+            sharing.real = real;
+        }
     }
     pub fn sharing_mut(&mut self) -> Option<&mut Sharing> {
         self.sharing.as_deref_mut()
@@ -765,108 +1349,8 @@ impl Heap {
             *mark &= !PRIVATE;
         }
     }
-    /// Whether a deep copy may return `id` itself: it is frozen already, or
-    /// it and everything it reaches can be frozen now. Only non-empty lists,
-    /// tuples, dicts and sets that were never written after construction are
-    /// frozen; their elements must be values copies return unchanged or
-    /// containers that can be frozen too.
-    /// Fast inline check for `deep_copy_with`: returns `Some(true)` if frozen,
-    /// `Some(false)` if known private, or `None` if `share()` must inspect it.
-    #[inline]
-    pub(crate) fn share_fast(&self, id: ObjId) -> Option<bool> {
-        let sharing = self.sharing.as_deref()?;
-        let mark = sharing.marks[id.0 as usize];
-        if mark & FROZEN != 0 {
-            Some(true)
-        } else if mark & PRIVATE != 0 {
-            Some(false)
-        } else {
-            None
-        }
-    }
-    pub(crate) fn share(&mut self, id: ObjId) -> bool {
-        let Some(sharing) = &self.sharing else {
-            return false;
-        };
-        let index = id.0 as usize;
-        let mark = sharing.marks[index];
-        if mark & FROZEN != 0 {
-            return true;
-        }
-        if mark & PRIVATE != 0 {
-            return false;
-        }
-        if sharing.banned.contains(&(mark >> SITE_SHIFT)) {
-            self.sharing.as_mut().unwrap().marks[index] |= PRIVATE;
-            return false;
-        }
-        let shareable = {
-            let object = match &self.objects[index] {
-                Some(HeapObject::Owned(object)) => object,
-                Some(HeapObject::Shared(object)) => object.as_ref(),
-                None => unreachable!(),
-            };
-            let mut nested: Option<Vec<ObjId>> = None;
-            let mut ok = true;
-            let mut check = |child: Value| -> bool {
-                match child {
-                    Value::Null => false,
-                    Value::Object(child) => match self.get(Value::Object(child)) {
-                        Some(
-                            Object::Text(_)
-                            | Object::Range(_)
-                            | Object::Bag { .. }
-                            | Object::Drone(_),
-                        ) => true,
-                        Some(
-                            Object::List(_) | Object::Tuple(_) | Object::Dict(_) | Object::Set(_),
-                        ) => {
-                            nested.get_or_insert_with(Vec::new).push(child);
-                            true
-                        }
-                        _ => false,
-                    },
-                    _ => true,
-                }
-            };
-            let containers = match object {
-                Object::List(values) | Object::Tuple(values) if !values.is_empty() => {
-                    for &child in values {
-                        if !check(child) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    true
-                }
-                // A shared table must also be laid out as its copy would be.
-                Object::Dict(table) | Object::Set(table)
-                    if table.canonical(false) && self.distinct_keys(table) =>
-                {
-                    for entry in table.entries.iter().flatten() {
-                        if !check(entry.key) {
-                            ok = false;
-                            break;
-                        }
-                        if !table.is_set && !check(entry.value) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    true
-                }
-                _ => false,
-            };
-            containers
-                && ok
-                && nested.is_none_or(|children| children.into_iter().all(|c| self.share(c)))
-        };
-        let sharing = self.sharing.as_mut().unwrap();
-        sharing.marks[index] |= if shareable { FROZEN } else { PRIVATE };
-        shareable
-    }
     pub fn object_identity_v1(&self, id: ObjId) -> Result<u64> {
-        if self.get(Value::Object(id)).is_none() {
+        if !self.is_live_value(Value::Object(id)) {
             return Err(ValueError::new("invalid_object_identity"));
         }
         Ok((u64::from(self.object_generations[id.0 as usize]) << 32) | (u64::from(id.0) + 1))
@@ -878,6 +1362,7 @@ impl Heap {
         Ok((u64::from(self.store_generations[id.0 as usize]) << 32) | (u64::from(id.0) + 1))
     }
     pub fn get(&self, value: Value) -> Option<&Object> {
+        debug_assert!(self.is_live_value(value), "a dead object is used");
         value
             .object()
             .and_then(|id| self.objects.get(id.0 as usize))
@@ -885,19 +1370,72 @@ impl Heap {
             .map(|slot| match slot {
                 HeapObject::Owned(object) => object,
                 HeapObject::Shared(object) => object.as_ref(),
+                HeapObject::Split(split) => split.view(self.space),
             })
     }
     pub fn get_mut(&mut self, value: Value) -> Option<&mut Object> {
         let index = value.object()?.0 as usize;
-        if let Some(sharing) = &mut self.sharing {
-            sharing.write(index);
+        if let Some(sharing) = &mut self.sharing
+            && sharing.write(index)
+        {
+            return Some(self.own(index));
         }
         let slot = self.objects.get_mut(index)?;
         match slot {
             Some(HeapObject::Owned(object)) => Some(object),
-            Some(HeapObject::Shared(_)) => Some(Self::detach(slot)),
-            None => None,
+            Some(HeapObject::Shared(_)) => {
+                let object = Self::detach(slot);
+                self.words_since_collection += object.extent();
+                Some(object)
+            }
+            Some(HeapObject::Split(_)) | None => None,
         }
+    }
+    /// The current space's own version of a frozen object.
+    fn own(&mut self, index: usize) -> &mut Object {
+        let space = self.space;
+        if !matches!(&self.objects[index], Some(HeapObject::Split(split)) if split.is_owned(space))
+        {
+            self.split(index);
+        }
+        let Some(HeapObject::Split(split)) = &mut self.objects[index] else {
+            unreachable!()
+        };
+        if split.space == space {
+            return &mut split.own;
+        }
+        let place = split.place(space).expect("own version");
+        &mut split.more[place].1
+    }
+    #[cold]
+    fn split(&mut self, index: usize) {
+        let sharing = self.sharing.as_mut().expect("sharing");
+        sharing.ban(index);
+        sharing.touch(ObjId(index as u32));
+        sharing.viewer = None;
+        sharing.marks[index] &= !(LEAF | BARE);
+        self.slots[index] = Room::Owner;
+        self.allocations_since_collection += 1;
+        let (space, slot) = (self.space, &mut self.objects[index]);
+        let base = match slot.take().expect("live value") {
+            HeapObject::Owned(object) => object,
+            HeapObject::Shared(object) => std::rc::Rc::unwrap_or_clone(object),
+            HeapObject::Split(mut split) => {
+                self.words_since_collection += split.base.extent();
+                if let Err(place) = split.place(space) {
+                    split.more.insert(place, (space, split.base.clone()));
+                }
+                *slot = Some(HeapObject::Split(split));
+                return;
+            }
+        };
+        self.words_since_collection += base.extent();
+        *slot = Some(HeapObject::Split(Box::new(Split {
+            space,
+            own: base.clone(),
+            base,
+            more: vec![],
+        })));
     }
     /// The values of an internal sequence. Sequences are never frozen for
     /// sharing, so their writes need no sharing mark.
@@ -938,10 +1476,20 @@ impl Heap {
         self.text(text.encode_utf16().collect())
     }
     pub fn list(&mut self, elements: Vec<Value>) -> Value {
-        self.alloc(Object::List(elements))
+        self.alloc(Object::List(elements.into()))
+    }
+    pub(crate) fn list_of(&mut self, elements: &[Value]) -> Value {
+        self.alloc(Object::List(elements.into()))
+    }
+    pub(crate) fn tuple_of(&mut self, elements: &[Value]) -> Value {
+        self.alloc(Object::Tuple(elements.into()))
     }
     pub fn tuple(&mut self, elements: Vec<Value>) -> Value {
-        self.alloc(Object::Tuple(elements))
+        self.alloc(Object::Tuple(elements.into()))
+    }
+    #[inline]
+    pub(crate) fn pair(&mut self, elements: [Value; 2]) -> Value {
+        self.alloc(Object::Tuple(elements.into()))
     }
     pub fn range(&mut self, start: f64, end: f64, step: f64) -> Result<Value> {
         let range = ScriptRange::new(start, end, step)
@@ -952,16 +1500,19 @@ impl Heap {
         self.allocations_since_collection += 1;
     }
     pub fn new_store(&mut self) -> StoreId {
+        self.add_store(Namespace::default())
+    }
+    fn add_store(&mut self, store: Namespace) -> StoreId {
         self.allocations_since_collection += 1;
         if let Some(id) = self.free_stores.pop() {
             self.store_generations[id.0 as usize] = self.store_generations[id.0 as usize]
                 .checked_add(1)
                 .expect("store identity exhausted");
-            self.stores[id.0 as usize] = Some(Namespace::default());
+            self.stores[id.0 as usize] = Some(store);
             id
         } else {
             let id = StoreId(self.stores.len() as u32);
-            self.stores.push(Some(Namespace::default()));
+            self.stores.push(Some(store));
             self.store_generations.push(0);
             id
         }
@@ -983,6 +1534,9 @@ impl Heap {
     pub fn symbol_name(&self, symbol: u32) -> &str {
         &self.symbols.names[symbol as usize]
     }
+    pub(crate) fn shared_name(&self, symbol: u32) -> std::rc::Rc<str> {
+        self.symbols.names[symbol as usize].clone()
+    }
     /// Hands the interner on, e.g. to the next run on this thread.
     pub fn take_symbols(&mut self) -> Symbols {
         std::mem::take(&mut self.symbols)
@@ -1001,9 +1555,9 @@ impl Heap {
     #[inline]
     pub fn store_get_symbol(&self, id: StoreId, symbol: u32) -> Option<(Value, bool)> {
         let store = self.store(id);
-        store.index.get(&symbol).map(|index| {
-            let b = &store.fields[*index];
-            (b.value, b.is_static)
+        store.find(symbol).map(|place| {
+            let field = store.field(place);
+            (field.value, field.is_static)
         })
     }
     pub fn store_set(&mut self, id: StoreId, name: String, value: Value, is_static: bool) {
@@ -1019,42 +1573,71 @@ impl Heap {
     /// learned from one namespace usually holds for its copies as well.
     #[inline]
     pub fn store_position(&self, id: StoreId, symbol: u32, hint: usize) -> Option<usize> {
-        let store = self.store(id);
-        if store
-            .fields
-            .get(hint)
-            .is_some_and(|binding| binding.symbol == symbol)
-        {
-            return Some(hint);
-        }
-        store.index.get(&symbol).copied()
+        self.store(id).place(symbol, hint)
     }
     #[inline]
-    pub fn store_binding(&self, id: StoreId, position: usize) -> &Binding {
-        &self.store(id).fields[position]
+    pub fn store_binding(&self, id: StoreId, position: usize) -> Binding {
+        self.store(id).field(position)
     }
     #[inline]
     pub fn store_update(&mut self, id: StoreId, position: usize, value: Value, is_static: bool) {
         let store = self.stores[id.0 as usize].as_mut().expect("live namespace");
-        store.version = store.version.wrapping_add(1);
-        let binding = &mut store.fields[position];
-        binding.value = value;
-        binding.is_static = is_static;
+        store.set(position, value, Flags::new(is_static, 0));
+    }
+    /// The namespace that has `symbol` and its place in it, found through a
+    /// position hint that later lookups at the same place reuse.
+    #[inline(always)]
+    pub(crate) fn field(
+        &self,
+        id: StoreId,
+        symbol: u32,
+        hint: &std::cell::Cell<u32>,
+    ) -> Option<(&Namespace, usize)> {
+        let store = self.stores[id.0 as usize].as_ref()?;
+        let known = hint.get();
+        let place = store.place(symbol, known as usize)?;
+        if place as u32 != known {
+            hint.set(place as u32);
+        }
+        Some((store, place))
+    }
+    /// Sets the field of `symbol`, looked up like `field`.
+    #[inline(always)]
+    pub(crate) fn set_field(
+        &mut self,
+        id: StoreId,
+        symbol: u32,
+        hint: &std::cell::Cell<u32>,
+        value: Value,
+        flags: Flags,
+    ) {
+        let store = self.stores[id.0 as usize].as_mut().expect("live namespace");
+        let known = hint.get();
+        match store.place(symbol, known as usize) {
+            Some(place) => {
+                if place as u32 != known {
+                    hint.set(place as u32);
+                }
+                store.set(place, value, flags);
+            }
+            None => {
+                let place = store.add(symbol, known as usize, value, flags);
+                hint.set(place as u32);
+            }
+        }
+    }
+    /// A new store with the same fields as `template`.
+    pub(crate) fn new_store_like(&mut self, template: StoreId) -> StoreId {
+        self.add_store(self.store(template).clone())
     }
     pub fn store_set_symbol(&mut self, id: StoreId, symbol: u32, value: Value, is_static: bool) {
         let store = self.stores[id.0 as usize].as_mut().expect("live namespace");
-        store.version = store.version.wrapping_add(1);
-        if let Some(index) = store.index.get(&symbol).copied() {
-            store.fields[index].value = value;
-            store.fields[index].is_static = is_static;
-        } else {
-            let index = store.fields.len();
-            std::rc::Rc::make_mut(&mut store.index).insert(symbol, index);
-            store.fields.push(Binding {
-                symbol,
-                value,
-                is_static,
-            });
+        let flags = Flags::new(is_static, 0);
+        match store.find(symbol) {
+            Some(place) => store.set(place, value, flags),
+            None => {
+                store.add(symbol, 0, value, flags);
+            }
         }
     }
     pub fn namespace_lookup_symbol(
@@ -1104,8 +1687,8 @@ impl Heap {
         self.string_view(value).map(|view| view.as_slice().to_vec())
     }
     pub fn string_view(&self, value: Value) -> Option<Utf16<'_>> {
-        match value {
-            Value::Char(unit) => Some(Utf16::Unit([unit])),
+        match value.kind() {
+            Is::Char(unit) => Some(Utf16::Unit([unit])),
             _ => match self.get(value) {
                 Some(Object::Text(units)) => Some(Utf16::Slice(units)),
                 _ => None,
@@ -1116,15 +1699,15 @@ impl Heap {
         self.text_units(value)
     }
     pub fn type_name(&self, value: Value) -> &'static str {
-        match value {
-            Value::Null => "null",
-            Value::None => "PyNone",
-            Value::Number(_) => "PyNumber",
-            Value::Bool(_) => "PyBool",
-            Value::Char(_) => "PyString",
-            Value::Direction(_) => "PyGridDirection",
-            Value::Ground { .. } => "GroundSO",
-            Value::Resource { category, .. } => match category {
+        match value.kind() {
+            Is::Null => "null",
+            Is::None => "PyNone",
+            Is::Number(_) => "PyNumber",
+            Is::Bool(_) => "PyBool",
+            Is::Char(_) => "PyString",
+            Is::Direction(_) => "PyGridDirection",
+            Is::Ground { .. } => "GroundSO",
+            Is::Resource { category, .. } => match category {
                 0 => "ItemSO",
                 1 => "EntitySO",
                 2 => "GroundSO",
@@ -1133,8 +1716,8 @@ impl Heap {
                 5 => "HatSO",
                 _ => "UnknownResource",
             },
-            Value::Unassigned => "PyUnassigned",
-            Value::Object(_) => match self.get(value).expect("live value") {
+            Is::Unassigned => "PyUnassigned",
+            Is::Object(_) => match self.get(value).expect("live value") {
                 Object::Text(_) => "PyString",
                 Object::List(_) => "PyList",
                 Object::Tuple(_) => "PyTuple",
@@ -1150,10 +1733,10 @@ impl Heap {
         }
     }
     pub fn is_string(&self, value: Value) -> bool {
-        matches!(value, Value::Char(_)) || matches!(self.get(value), Some(Object::Text(_)))
+        matches!(value.kind(), Is::Char(_)) || matches!(self.get(value), Some(Object::Text(_)))
     }
     pub fn is_sequence(&self, value: Value) -> bool {
-        matches!(value, Value::Char(_))
+        matches!(value.kind(), Is::Char(_))
             || matches!(
                 self.get(value),
                 Some(
@@ -1166,11 +1749,13 @@ impl Heap {
             )
     }
     pub fn sequence_count(&self, value: Value) -> Result<i32> {
-        Ok(match value {
-            Value::Char(_) => 1,
+        Ok(match value.kind() {
+            Is::Char(_) => 1,
             _ => match self.get(value) {
                 Some(Object::Text(x)) => x.len() as i32,
-                Some(Object::List(x) | Object::Tuple(x) | Object::Sequence(x)) => x.len() as i32,
+                Some(Object::List(x)) => x.len() as i32,
+                Some(Object::Sequence(x)) => x.len() as i32,
+                Some(Object::Tuple(x)) => x.len() as i32,
                 Some(Object::Range(x)) => x.count(),
                 _ => return Err(ValueError::new("error_index_on_non_indexable")),
             },
@@ -1180,11 +1765,13 @@ impl Heap {
         if index < 0 || index >= self.sequence_count(value)? {
             return Err(ValueError::new("IndexOutOfRangeException"));
         }
-        Ok(match value {
-            Value::Char(unit) => Value::Char(unit),
+        Ok(match value.kind() {
+            Is::Char(_) => value,
             _ => match self.get(value) {
                 Some(Object::Text(x)) => Value::Char(x[index as usize]),
-                Some(Object::List(x) | Object::Tuple(x) | Object::Sequence(x)) => x[index as usize],
+                Some(Object::List(x)) => x[index as usize],
+                Some(Object::Sequence(x)) => x[index as usize],
+                Some(Object::Tuple(x)) => x[index as usize],
                 Some(Object::Range(x)) => Value::Number(
                     x.index(index)
                         .map_err(|_| ValueError::new("IndexOutOfRangeException"))?,
@@ -1198,7 +1785,7 @@ impl Heap {
             self.sequence_count(value)
         } else {
             match self.get(value) {
-                Some(Object::Dict(t) | Object::Set(t)) => Ok(t.count as i32),
+                Some(Object::Dict(t) | Object::Set(t)) => Ok(t.count() as i32),
                 _ => Err(ValueError::new("error_wrong_args")),
             }
         }
@@ -1231,12 +1818,7 @@ impl Heap {
         Ok(())
     }
     fn elements(&self, value: Value) -> Option<&[Value]> {
-        match self.get(value) {
-            Some(Object::List(values) | Object::Tuple(values) | Object::Sequence(values)) => {
-                Some(values)
-            }
-            _ => None,
-        }
+        self.get(value)?.elements()
     }
     fn sequence_equals(&self, left: Value, right: Value, steps: &mut i32) -> Result<bool> {
         if let (Some(left), Some(right)) = (self.elements(left), self.elements(right)) {
@@ -1244,7 +1826,12 @@ impl Heap {
                 return Ok(false);
             }
             for (left, right) in left.iter().zip(right) {
-                if !self.py_equals(*left, *right, steps)? {
+                if let (Some(left), Some(right)) = (left.plain_number(), right.plain_number()) {
+                    Self::charge_comparison(steps)?;
+                    if left != right {
+                        return Ok(false);
+                    }
+                } else if !self.py_equals(*left, *right, steps)? {
                     return Ok(false);
                 }
             }
@@ -1284,16 +1871,15 @@ impl Heap {
                 Ok(false)
             };
         }
-        Ok(match left {
-            Value::None => matches!(right, Value::None),
-            Value::Unassigned => false,
-            Value::Direction(a) => matches!(right,Value::Direction(b) if a==b),
-            Value::Resource {
+        Ok(match left.kind() {
+            Is::None | Is::Direction(_) => left == right,
+            Is::Unassigned => false,
+            Is::Resource {
                 category: a,
                 index: b,
             } => right.resource().is_some_and(|(c, d)| a == c && b == d),
-            Value::Ground { index, .. } => right.resource() == Some((2, index)),
-            Value::Object(id) => match self.get(left).unwrap() {
+            Is::Ground { index, .. } => right.resource() == Some((2, index)),
+            Is::Object(id) => match self.get(left).unwrap() {
                 Object::List(_) | Object::Sequence(_) => {
                     return if self.is_sequence(right) {
                         self.sequence_equals(left, right, steps)
@@ -1335,10 +1921,10 @@ impl Heap {
                     let Some(Object::Dict(b)) = self.get(right) else {
                         return Ok(false);
                     };
-                    if a.count != b.count {
+                    if a.count() != b.count() {
                         return Ok(false);
                     }
-                    for entry in a.entries.iter().flatten() {
+                    for entry in a.entries() {
                         let Some(other) = self.table_slot(right, entry.key)? else {
                             return Ok(false);
                         };
@@ -1346,8 +1932,8 @@ impl Heap {
                             .table_slot(left, entry.key)?
                             .ok_or_else(|| ValueError::new("KeyNotFoundException"))?;
                         if !self.py_equals(
-                            a.entries[own].as_ref().unwrap().value,
-                            b.entries[other].as_ref().unwrap().value,
+                            a.entry(own).unwrap().value,
+                            b.entry(other).unwrap().value,
                             steps,
                         )? {
                             return Ok(false);
@@ -1359,10 +1945,10 @@ impl Heap {
                     let Some(Object::Set(b)) = self.get(right) else {
                         return Ok(false);
                     };
-                    if a.count != b.count {
+                    if a.count() != b.count() {
                         return Ok(false);
                     }
-                    for entry in a.entries.iter().flatten() {
+                    for entry in a.entries() {
                         if self.table_slot(right, entry.key)?.is_none() {
                             return Ok(false);
                         }
@@ -1378,7 +1964,7 @@ impl Heap {
                 Object::Function(_) | Object::Module(_) => right == Value::Object(id),
                 Object::Text(_) => unreachable!(),
             },
-            Value::Null | Value::Number(_) | Value::Bool(_) | Value::Char(_) => unreachable!(),
+            Is::Null | Is::Number(_) | Is::Bool(_) | Is::Char(_) => unreachable!(),
         })
     }
     pub fn compare(&self, left: Value, right: Value, steps: &mut i32) -> Result<i32> {
@@ -1447,11 +2033,144 @@ impl Heap {
         table.insert(key, hashes);
         Ok(())
     }
+    #[inline(always)]
     fn resource_hash_override(&self, value: Value) -> Option<ResourceHashes> {
+        self.resource_hashes.as_ref()?;
+        self.bound_hashes(value)
+    }
+    #[cold]
+    fn bound_hashes(&self, value: Value) -> Option<ResourceHashes> {
         let table = self.resource_hashes.as_ref()?;
         table.get(&ResourceHashKey::of(value)?).copied()
     }
+    /// The hash and the size of a usual key: a plain value, a text, or a
+    /// tuple of usual keys. Both are what `hash` and `size` say.
+    #[inline]
+    pub(crate) fn measured(&self, key: Value) -> Option<(i32, i32)> {
+        match key.plain_number() {
+            Some(number) => Some((number_hash(number), 1)),
+            None => self.measured_any(key),
+        }
+    }
+    fn measured_any(&self, key: Value) -> Option<(i32, i32)> {
+        if let Some(Object::Tuple(elements)) = self.get(key) {
+            let digest = self.digest(elements)?;
+            return Some((digest.hash(), digest.size()));
+        }
+        self.measured_plain(key)
+    }
+    /// `measured` for what is neither a number nor a tuple.
+    fn measured_plain(&self, key: Value) -> Option<(i32, i32)> {
+        if self.resource_hashes.is_some() {
+            return None;
+        }
+        Some(match key.kind() {
+            Is::Resource { category, index } => (((u32::from(category) << 24) ^ index) as i32, 1),
+            Is::Direction(direction) => (i32::from(direction), 1),
+            Is::Object(_) => match self.get(key)? {
+                Object::Text(units) => (string_hash(units), 1.max(units.len() as i32 / 8)),
+                _ => return None,
+            },
+            Is::Null | Is::Unassigned => return None,
+            _ => (self.hash_any(key).ok()?, 1),
+        })
+    }
+    /// `measured` for a tuple.
+    #[inline]
+    fn digest(&self, elements: &Elements) -> Option<elements::Digest> {
+        if self.resource_hashes.is_some() {
+            return None;
+        }
+        elements.digest().or_else(|| self.new_digest(elements))
+    }
+    fn new_digest(&self, elements: &Elements) -> Option<elements::Digest> {
+        let (mut hash, mut size, mut equal) = (1430287_i32, 0_i32, true);
+        for child in elements.iter() {
+            let (own, count) = match child.plain_number() {
+                Some(number) => {
+                    equal &= !number.is_nan();
+                    (number_hash(number), 1)
+                }
+                None => match self.get(*child) {
+                    Some(Object::Tuple(elements)) => {
+                        let digest = self.digest(elements)?;
+                        equal &= digest.equals_itself();
+                        (digest.hash(), digest.size())
+                    }
+                    // Tuples hash a ground by its identity.
+                    None if matches!(child.kind(), Is::Ground { .. }) => return None,
+                    _ => self.measured_plain(*child)?,
+                },
+            };
+            hash = hash.wrapping_mul(7302013) ^ own;
+            size = size.checked_add(count)?;
+        }
+        let digest = elements::Digest::new(hash, size, equal)?;
+        if !self.partial {
+            elements.set_digest(digest);
+        }
+        Some(digest)
+    }
+    /// Whether two usual keys are equal to `py_equals`, which decides where
+    /// this does not.
+    #[inline]
+    fn usual_equals(&self, left: Value, right: Value) -> Option<bool> {
+        if let (Some(left), Some(right)) = (left.plain_number(), right.plain_number()) {
+            return Some(left == right);
+        }
+        if let Some(equal) = left.plain_equals(right) {
+            return Some(equal);
+        }
+        let Object::Tuple(elements) = self.get(right)? else {
+            return None;
+        };
+        self.tuples_equal(left, right, elements)
+    }
+    /// The same for what may be a tuple, and a tuple and its elements.
+    fn tuples_equal(&self, left: Value, right: Value, elements: &Elements) -> Option<bool> {
+        if left == right
+            && elements
+                .digest()
+                .is_some_and(|digest| digest.equals_itself())
+        {
+            return Some(true);
+        }
+        let Object::Tuple(left) = self.get(left)? else {
+            return None;
+        };
+        if left.len() != elements.len() {
+            return Some(false);
+        }
+        for (left, right) in left.iter().zip(elements.iter()) {
+            if let Some(equal) = left.plain_equals(*right) {
+                if !equal {
+                    return Some(false);
+                }
+                continue;
+            }
+            if let (Some(left), Some(right)) = (left.plain_number(), right.plain_number()) {
+                if left != right {
+                    return Some(false);
+                }
+                continue;
+            }
+            let Object::Tuple(elements) = self.get(*right)? else {
+                return None;
+            };
+            if !self.tuples_equal(*left, *right, elements)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+    #[inline]
     pub fn hash(&self, value: Value) -> Result<i32> {
+        match value.plain_number() {
+            Some(number) => Ok(number_hash(number)),
+            None => self.hash_any(value),
+        }
+    }
+    fn hash_any(&self, value: Value) -> Result<i32> {
         if let Some(hashes) = self.resource_hash_override(value) {
             return Ok(hashes.script);
         }
@@ -1464,16 +2183,20 @@ impl Heap {
         if self.is_string(value) {
             return Ok(string_hash(self.string_view(value).unwrap().as_slice()));
         }
-        Ok(match value {
-            Value::None => 12903874,
-            Value::Unassigned => 12903875,
-            Value::Direction(x) => i32::from(x),
-            Value::Resource { category, index } => ((u32::from(category) << 24) ^ index) as i32,
-            Value::Ground { name_hash, .. } => name_hash,
-            Value::Object(id) => match self.get(value).unwrap() {
+        Ok(match value.kind() {
+            Is::None => 12903874,
+            Is::Unassigned => 12903875,
+            Is::Direction(x) => i32::from(x),
+            Is::Resource { category, index } => ((u32::from(category) << 24) ^ index) as i32,
+            Is::Ground { index, .. } => self.symbols.ground_hashes[index as usize],
+            Is::Object(id) => match self.get(value).unwrap() {
                 Object::Tuple(elements) => {
                     let mut hash = 1430287_i32;
-                    for child in elements {
+                    for child in elements.iter() {
+                        if let Some(number) = child.plain_number() {
+                            hash = hash.wrapping_mul(7302013) ^ number_hash(number);
+                            continue;
+                        }
                         self.ensure_key(*child)?;
                         hash = hash.wrapping_mul(7302013) ^ self.clr_hash(*child)?;
                     }
@@ -1493,7 +2216,7 @@ impl Heap {
                 Object::Drone(drone) => drone.generation,
                 _ => id.0 as i32,
             },
-            Value::Null | Value::Number(_) | Value::Bool(_) | Value::Char(_) => unreachable!(),
+            Is::Null | Is::Number(_) | Is::Bool(_) | Is::Char(_) => unreachable!(),
         })
     }
     /// PyTuple calls each element's CLR GetHashCode, rather than PyGetHashCode.
@@ -1504,7 +2227,7 @@ impl Heap {
         if let Some(hashes) = self.resource_hash_override(value) {
             return Ok(hashes.clr);
         }
-        if let Value::Ground { index, variant, .. } = value {
+        if let Is::Ground { index, variant } = value.kind() {
             Ok(0x2000_0000_i32
                 .wrapping_add((index as i32).wrapping_mul(0x20000))
                 .wrapping_add(variant as i32))
@@ -1529,22 +2252,27 @@ impl Heap {
         let mut total = 0_i32;
         match self.get(value) {
             Some(Object::Text(units)) => return Ok(1.max(units.len() as i32 / 8)),
-            Some(Object::List(values) | Object::Tuple(values)) => {
+            Some(object @ (Object::List(_) | Object::Tuple(_))) => {
+                let values = object.elements().unwrap_or_default();
                 for value in values {
+                    if value.object().is_none() && *value != Value::Null {
+                        total = total.wrapping_add(1);
+                        continue;
+                    }
                     total = total
                         .checked_add(self.size(*value)?)
                         .ok_or_else(|| ValueError::new("OverflowException"))?;
                 }
             }
             Some(Object::Dict(table) | Object::Set(table)) => {
-                for entry in table.entries.iter().flatten() {
+                for entry in table.entries() {
                     total = total
                         .checked_add(self.size(entry.key)?)
                         .ok_or_else(|| ValueError::new("OverflowException"))?;
                 }
             }
             Some(Object::Module(module)) => {
-                return Ok(self.store(module.fields).fields.len() as i32);
+                return Ok(self.store(module.fields).len() as i32);
             }
             Some(Object::Sequence(_)) => return Err(ValueError::new("NotImplementedException")),
             _ => return Ok(1),

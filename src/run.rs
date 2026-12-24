@@ -13,8 +13,9 @@ use crate::{
     runtime::{Execution, Progress},
     stock::Stock,
     streams::{Entropy, StreamFactory},
-    value::Sharing,
-    vm::{CodeCache, Vm},
+    surface::World,
+    value::{Sharing, Value},
+    vm::{CodeCache, Vm, fast},
 };
 
 /// Distinct sites a batch may ban before it leaves sharing off.
@@ -23,24 +24,28 @@ const MAX_SHARING_VIOLATIONS: u32 = 8;
 pub const HARD_MAX_RUN_WALL: std::time::Duration = std::time::Duration::from_secs(5);
 /// Hardcoded per-process wall-clock limit for CLI invocations (non-configurable).
 pub const HARD_MAX_PROCESS_WALL: std::time::Duration = std::time::Duration::from_secs(15);
+/// Runs the fast engine may give up on before a batch that it never finished
+/// a run of goes straight to the reference interpreter.
+const MAX_FAST_ABORTS: u32 = 2;
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    io::Read,
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::Instant,
 };
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
 fn digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex(&Sha256::digest(bytes))
 }
 
 /// The SHA-256 of a request's JSON text, as `serde_json::to_vec` writes it,
@@ -59,12 +64,41 @@ pub fn request_digest(request: &Json) -> Result<String, String> {
     let mut writer = std::io::BufWriter::with_capacity(1 << 16, Hasher(Sha256::new()));
     serde_json::to_writer(&mut writer, request).map_err(|error| error.to_string())?;
     let hasher = writer.into_inner().map_err(|error| error.to_string())?;
-    Ok(hasher
-        .0
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex(&hasher.0.finalize()))
+}
+
+/// The hash of a request, which another thread may be making.
+type RequestHash =
+    LazyLock<Result<String, String>, Box<dyn FnOnce() -> Result<String, String> + Send>>;
+
+/// The scripts of a request, as far as they are the same with any game data.
+pub struct Scripts {
+    sources: BTreeMap<String, Vec<u16>>,
+    entry: Option<parse::Early>,
+}
+impl Scripts {
+    pub fn read(entry: &str, modules: &[(String, String)]) -> Self {
+        let texts = map_parallel(modules, |(_, text)| utf16(text));
+        let names = modules.iter().map(|(name, _)| name.clone());
+        let sources: BTreeMap<_, _> = names.zip(texts).collect();
+        Self {
+            entry: sources.get(entry).map(|text| parse::Early::parse(text)),
+            sources,
+        }
+    }
+}
+fn utf16(text: &str) -> Vec<u16> {
+    if text.is_ascii() {
+        text.bytes().map(u16::from).collect()
+    } else {
+        text.encode_utf16().collect()
+    }
+}
+
+/// A thread for parsing or running scripts, whose code and values can be
+/// nested as deeply as they like. Stack that is never used takes no memory.
+pub fn roomy_thread() -> thread::Builder {
+    thread::Builder::new().stack_size(256 << 20)
 }
 
 /// Applies `map` to each item on up to eight threads, keeping their order.
@@ -81,7 +115,11 @@ pub fn map_parallel<T: Sync, R: Send>(items: &[T], map: impl Fn(&T) -> R + Sync)
     thread::scope(|scope| {
         let workers: Vec<_> = items
             .chunks(items.len().div_ceil(threads))
-            .map(|part| scope.spawn(move || part.iter().map(map).collect::<Vec<_>>()))
+            .map(|part| {
+                roomy_thread()
+                    .spawn_scoped(scope, move || part.iter().map(map).collect::<Vec<_>>())
+                    .expect("a thread")
+            })
             .collect();
         workers
             .into_iter()
@@ -102,16 +140,24 @@ fn engine_sha256() -> Result<String, String> {
     static HASH: OnceLock<Result<String, String>> = OnceLock::new();
     HASH.get_or_init(|| {
         let path = std::env::current_exe().map_err(|error| error.to_string())?;
-        Ok(digest(
-            &std::fs::read(path).map_err(|error| error.to_string())?,
-        ))
+        file_digest(&path).map_err(|error| error.to_string())
     })
     .clone()
 }
 
-fn read(path: &Path) -> Result<Json, String> {
-    serde_json::from_slice(&std::fs::read(path).map_err(|error| error.to_string())?)
-        .map_err(|error| error.to_string())
+/// Reads the file in pieces, as memory for all of it takes long to get.
+fn file_digest(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut piece = vec![0; 1 << 18];
+    loop {
+        match file.read(&mut piece) {
+            Ok(0) => return Ok(hex(&hasher.finalize())),
+            Ok(length) => hasher.update(&piece[..length]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn strings(value: &Json, label: &str) -> Result<Vec<String>, String> {
@@ -136,9 +182,8 @@ fn amount(value: &Json) -> Result<f64, String> {
         if bits.len() != 16 {
             return Err("binary64 input must contain 16 hex digits".into());
         }
-        Ok(f64::from_bits(
-            u64::from_str_radix(bits, 16).map_err(|error| error.to_string())?,
-        ))
+        let bits = u64::from_str_radix(bits, 16).map_err(|error| error.to_string())?;
+        Ok(Value::canonical(f64::from_bits(bits)))
     } else {
         value.as_f64().ok_or_else(|| "invalid numeric input".into())
     }
@@ -183,8 +228,22 @@ impl EntropyMode {
 
 /// Reads and verifies an extracted asset bundle.
 pub fn load_bundle(assets: &Path, binding: &Path) -> Result<Arc<Catalogue>, String> {
-    let binding = read(binding)?;
-    let binding = SourceBinding {
+    let read = |path| std::fs::read(path).map_err(|error: std::io::Error| error.to_string());
+    let binding = source_binding(&read(binding)?)?;
+    verify(read(assets)?, &binding)
+}
+/// The same for the texts of its files.
+pub fn load_texts(assets: Vec<u8>, binding: &[u8]) -> Result<Arc<Catalogue>, String> {
+    verify(assets, &source_binding(binding)?)
+}
+fn verify(assets: Vec<u8>, binding: &SourceBinding) -> Result<Arc<Catalogue>, String> {
+    Catalogue::from_vec(assets, binding)
+        .map(Arc::new)
+        .map_err(|error| error.to_string())
+}
+fn source_binding(text: &[u8]) -> Result<SourceBinding, String> {
+    let binding: Json = serde_json::from_slice(text).map_err(|error| error.to_string())?;
+    Ok(SourceBinding {
         asset_sha256: binding["asset_sha256"]
             .as_str()
             .ok_or("missing asset hash")?
@@ -195,10 +254,7 @@ pub fn load_bundle(assets: &Path, binding: &Path) -> Result<Arc<Catalogue>, Stri
             .into(),
         game_hashes: serde_json::from_value(binding["game_hashes"].clone())
             .map_err(|error| error.to_string())?,
-    };
-    Ok(Arc::new(
-        Catalogue::load(assets, &binding).map_err(|error| error.to_string())?,
-    ))
+    })
 }
 
 pub fn execute(assets: &Path, binding: &Path, request_path: &Path) -> Result<Json, String> {
@@ -215,31 +271,26 @@ pub fn execute_bytes(
 ) -> Result<Json, String> {
     let began = Instant::now();
     let catalogue = load_bundle(assets, binding)?;
-    run_once(Prepared::prepare(catalogue, request)?, entropy, began)
+    run_once(&Prepared::prepare(catalogue, request)?, entropy, began)
 }
 
-/// `execute_bytes` for a request built in this process, with its catalogue
-/// already loaded.
-pub fn execute_request(
-    catalogue: Arc<Catalogue>,
-    request: &Json,
-    entropy: EntropyMode,
-) -> Result<Json, String> {
-    let began = Instant::now();
-    run_once(Prepared::prepare_value(catalogue, request)?, entropy, began)
-}
-
-fn run_once(
-    preparation: Preparation,
+/// Runs the request's own seed. `began` is when its preparation began.
+pub fn run_once(
+    preparation: &Preparation,
     entropy: EntropyMode,
     began: Instant,
 ) -> Result<Json, String> {
     let prepared = match preparation {
         Preparation::Ready(prepared) => prepared,
-        Preparation::ParseError(report) => return Ok(report),
+        Preparation::ParseError(report) => return Ok(report.clone()),
     };
-    let mut result =
-        prepared.run_seed_since(prepared.seed, entropy, began, &mut CodeCache::default())?;
+    let mut result = prepared.run_seed_since(
+        prepared.seed,
+        entropy,
+        began,
+        &mut CodeCache::default(),
+        &|ending: &Ending| ending.report(),
+    )?;
     prepared.attach_provenance(&mut result)?;
     Ok(result)
 }
@@ -300,6 +351,7 @@ pub fn batch_bytes(
         workers,
         EntropyMode::Native,
         &stop,
+        |ending: &Ending| ending.report(),
         |seed, row| {
             let outcome = row.and_then(|row| {
                 if passed(&row, true) {
@@ -368,16 +420,19 @@ pub fn passed(row: &Json, leaderboard: bool) -> bool {
 
 /// Runs `count` consecutive seeds from `first` on up to `workers` threads.
 /// Workers take the next unstarted seed, so uneven run times stay balanced.
-/// `sink` receives every result as soon as it is ready, in completion order.
-/// Setting `stop` prevents further seeds from starting.
-pub fn run_seeds(
+/// `keep` takes what is needed of a seed, and `sink` receives that as soon as
+/// it is ready, in completion order. Setting `stop` prevents further seeds from
+/// starting.
+#[allow(clippy::too_many_arguments)]
+pub fn run_seeds<Row>(
     prepared: &Prepared,
     first: i32,
     count: u32,
     workers: usize,
     entropy: EntropyMode,
     stop: &AtomicBool,
-    sink: impl Fn(i32, Result<Json, String>) + Sync,
+    keep: impl Fn(&Ending) -> Row + Sync,
+    sink: impl Fn(i32, Result<Row, String>) + Sync,
 ) {
     schedule(
         first,
@@ -385,7 +440,13 @@ pub fn run_seeds(
         workers,
         stop,
         CodeCache::default,
-        |cache, seed| sink(seed, prepared.run_seed_cached(seed, entropy, cache)),
+        |cache, seed| {
+            let started = Instant::now();
+            sink(
+                seed,
+                prepared.run_seed_since(seed, entropy, started, cache, &keep),
+            );
+        },
     );
 }
 
@@ -418,7 +479,7 @@ fn schedule<State>(
     }
     thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(work);
+            roomy_thread().spawn_scoped(scope, work).expect("a thread");
         }
     });
 }
@@ -445,13 +506,173 @@ pub struct Prepared {
     entry: String,
     seed: i32,
     maximum: Duration,
+    patience: Option<Arc<Patience>>,
     hashes: BTreeMap<String, String>,
     compiler: Json,
-    request_sha256: String,
+    /// None if reports do not say what they are from.
+    request_sha256: Option<Arc<RequestHash>>,
     /// Allocation sites that a run wrote after sharing their objects, learnt
     /// by every worker's seeds together, and how many runs were repeated.
     sharing: Mutex<(FxHashSet<u32>, u32)>,
     counterfactual: Option<Arc<crate::counterfactual::Config>>,
+    /// Runs the fast engine gave up on. Any finished run clears it.
+    fast_aborts: AtomicU32,
+    /// What the fast engine may do out of order, as runs so far allow.
+    freedom: Mutex<fast::Freedom>,
+}
+
+/// When to abandon a seed that would run on, even in a loop that takes no
+/// time. Unlike the request's limit it does not end a seed at an exact time,
+/// and costs nothing.
+pub struct Patience {
+    /// Set to abandon every seed.
+    pub stop: Arc<AtomicBool>,
+    /// The simulated time a seed may take, in nanoseconds.
+    pub time_ns: i64,
+    /// How many lines a seed may print.
+    pub lines: usize,
+    /// How many of them its report has.
+    pub reported: usize,
+}
+impl Patience {
+    /// Whether a seed ends here. Asked about now and then.
+    pub(crate) fn ends(&self, now: Duration, lines: usize) -> bool {
+        now.0 > self.time_ns || lines > self.lines || self.stop.load(Ordering::Relaxed)
+    }
+}
+
+/// Which interpreter runs a seed. Results never depend on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    /// The fast engine, then the reference if it gives up.
+    Automatic,
+    /// The fast engine or nothing.
+    Fast,
+    Reference,
+    /// The reference with a real copy of everything that drones get from each
+    /// other. The slowest, with the least that could go wrong.
+    Plain,
+}
+
+/// One attempt at a seed.
+enum Attempt<Row> {
+    Done(Row),
+    /// A shared object from this allocation site was written to.
+    Shared(u32),
+    /// The fast engine gave up.
+    Aborted,
+    /// The fast engine must not take more freedom than this.
+    Overtaken(fast::Freedom),
+}
+
+/// How a seed ended.
+pub struct Ending<'a> {
+    prepared: &'a Prepared,
+    entropy: EntropyMode,
+    pub seed: i32,
+    pub status: &'static str,
+    /// Null, or the key of the script's error and where it was.
+    pub error: Json,
+    world: &'a World,
+    pub operations: f64,
+    output: &'a [Vec<u16>],
+    events: u64,
+    /// Seconds that it took.
+    initialization: f64,
+    execution: f64,
+    counterfactual: Option<&'a crate::counterfactual::Counterfactual>,
+}
+impl Ending<'_> {
+    pub fn simulated_ns(&self) -> i64 {
+        self.world.clock.now.0
+    }
+    pub fn goal_met(&self) -> bool {
+        self.status == "finished" && self.prepared.config.goal.met(self.world)
+    }
+    pub fn final_drones(&self) -> usize {
+        self.world.drones.iter().flatten().count()
+    }
+    /// The lines that the script printed, without those over the most to report.
+    pub fn output(&self) -> &[Vec<u16>] {
+        let patience = self.prepared.patience.as_ref();
+        let lines = patience.map_or(usize::MAX, |patience| patience.reported);
+        &self.output[..self.output.len().min(lines)]
+    }
+    /// The same as `passed` for the report.
+    pub fn passed(&self, leaderboard: bool) -> bool {
+        self.status == "finished" && (!leaderboard || (self.goal_met() && self.final_drones() == 1))
+    }
+    /// All of it.
+    pub fn report(&self) -> Json {
+        let prepared = self.prepared;
+        let output = self.output();
+        let items: BTreeMap<_, _> = prepared
+            .catalogue
+            .items
+            .iter()
+            .map(|definition| {
+                let value = self.world.stock.items[definition.id];
+                let bits = format!("{:016x}", value.to_bits());
+                (
+                    definition.name.clone(),
+                    json!({"value": value, "bits": bits}),
+                )
+            })
+            .collect();
+        let goal = &prepared.config.goal;
+        let mut row = json!({
+            "schema": "tfwr-rust-result-v1",
+            "status": self.status,
+            "error": self.error,
+            "mode": "normal",
+            "rng_policies": false,
+            "entropy": self.entropy.name(),
+            "entry": prepared.entry,
+            "seed": self.seed,
+            "leaderboard": prepared.leaderboard,
+            "simulated_ns": self.simulated_ns(),
+            "simulated_seconds": self.world.clock.now.seconds(),
+            "global_operations": self.operations,
+            "global_operations_bits": format!("{:016x}", self.operations.to_bits()),
+            "used_power": self.world.used_power,
+            "goal_met": self.goal_met(),
+            "goal_type": match goal {
+                Goal::Simulation => "simulation",
+                Goal::Reset(_) => "reset",
+                Goal::Resources(_) => "resources",
+            },
+            "items": items,
+            "output": output.iter().map(|units| String::from_utf16_lossy(units)).collect::<Vec<_>>(),
+            "output_utf16_units": output,
+            "events": self.events,
+            "timing": {
+                "initialization_wall_seconds": self.initialization,
+                "execution_wall_seconds": self.execution,
+            },
+            "final_drones": self.final_drones(),
+        });
+        if let Some(cf) = self.counterfactual {
+            row["counterfactual"] = json!(true);
+            row["counterfactual_rules"] = cf.rules_json();
+            row["counterfactual_hits"] = cf.hits_json();
+        }
+        row
+    }
+}
+
+/// Environment overrides for diagnosis: `TFWR_ENGINE=reference` leaves the fast
+/// engine out, `plain` also makes all copies real, and `trace` prints why the
+/// fast engine gave up.
+fn engine_option(name: &str) -> bool {
+    static OPTION: OnceLock<Option<String>> = OnceLock::new();
+    OPTION
+        .get_or_init(|| std::env::var("TFWR_ENGINE").ok())
+        .as_deref()
+        == Some(name)
+}
+
+fn known(hash: String) -> Option<Arc<RequestHash>> {
+    Some(Arc::new(LazyLock::new(Box::new(|| Ok(hash)))))
 }
 
 impl Prepared {
@@ -460,7 +681,8 @@ impl Prepared {
             serde_json::from_slice(request_bytes).map_err(|error| error.to_string())?;
         thread::scope(|scope| {
             let hash = scope.spawn(|| digest(request_bytes));
-            Self::prepare_with(catalogue, &request, || Ok(hash.join().unwrap()))
+            let hash = || hash.join().unwrap();
+            Self::prepare_with(catalogue, &request, None, || Ok(known(hash())))
         })
     }
 
@@ -470,14 +692,38 @@ impl Prepared {
     pub fn prepare_value(catalogue: Arc<Catalogue>, request: &Json) -> Result<Preparation, String> {
         thread::scope(|scope| {
             let hash = scope.spawn(|| request_digest(request));
-            Self::prepare_with(catalogue, request, || hash.join().unwrap())
+            let hash = || hash.join().unwrap();
+            Self::prepare_with(catalogue, request, None, || Ok(known(hash()?)))
         })
+    }
+
+    /// `prepare_value` for a request with a manifest of these scripts. The
+    /// hash is made while the request runs, or never without `provenance`:
+    /// then reports do not have what `attach_provenance` adds.
+    pub fn prepare_scripts(
+        catalogue: Arc<Catalogue>,
+        request: &Arc<Json>,
+        scripts: Scripts,
+        provenance: bool,
+    ) -> Result<Preparation, String> {
+        let hash = provenance.then(|| {
+            let hashed = Arc::clone(request);
+            let hash: Arc<RequestHash> =
+                Arc::new(LazyLock::new(Box::new(move || request_digest(&hashed))));
+            let made = Arc::clone(&hash);
+            thread::spawn(move || {
+                let _ = LazyLock::force(&made);
+            });
+            hash
+        });
+        Self::prepare_with(catalogue, request, Some(scripts), || Ok(hash))
     }
 
     fn prepare_with(
         catalogue: Arc<Catalogue>,
         request: &Json,
-        request_sha256: impl FnOnce() -> Result<String, String>,
+        scripts: Option<Scripts>,
+        request_sha256: impl FnOnce() -> Result<Option<Arc<RequestHash>>, String>,
     ) -> Result<Preparation, String> {
         if request["schema"] != "tfwr-rust-run-v1"
             || request["mode"] != "normal"
@@ -497,7 +743,9 @@ impl Prepared {
                 "a matching normal-mode compiler manifest with no RNG helpers is required".into(),
             );
         }
-        let mut sources = BTreeMap::new();
+        let own = scripts.is_some();
+        let (mut sources, early) =
+            scripts.map_or_else(Default::default, |scripts| (scripts.sources, scripts.entry));
         let mut hashes = BTreeMap::new();
         let modules: Vec<_> = request["sources"]
             .as_object()
@@ -508,18 +756,24 @@ impl Prepared {
         // in module order is the one reported.
         let checked = map_parallel(&modules, |&(name, source)| {
             let source = source.as_str().ok_or("module source must be text")?;
+            let listed = compiler["modules"][name]["output_sha256"].as_str();
+            if own && let Some(hash) = listed {
+                return Ok((hash.to_owned(), None));
+            }
             let hash = digest(source.as_bytes());
-            if compiler["modules"][name]["output_sha256"].as_str() != Some(&hash) {
+            if listed != Some(&hash) {
                 return Err(format!(
                     "emitted source hash differs from compiler manifest: {name}"
                 ));
             }
-            Ok((hash, source.encode_utf16().collect::<Vec<_>>()))
+            Ok((hash, Some(utf16(source))))
         });
         for (&(name, _), result) in modules.iter().zip(checked) {
             let (hash, units) = result?;
             hashes.insert(name.clone(), hash);
-            sources.insert(name.clone(), units);
+            if let Some(units) = units {
+                sources.insert(name.clone(), units);
+            }
         }
         if sources.len()
             != compiler["modules"]
@@ -533,7 +787,11 @@ impl Prepared {
         let sources = Arc::new(sources);
         let source = sources.get(entry).ok_or("entry module not supplied")?;
         let environment = Arc::new(catalogue.parser_environment());
-        let program = match parse::parse(source, &environment).and_then(|program| {
+        let program = match early {
+            Some(early) => early.finish(source, &environment),
+            None => parse::parse(source, &environment),
+        };
+        let program = match program.and_then(|program| {
             parse::validate(&program)?;
             Ok(program)
         }) {
@@ -547,8 +805,11 @@ impl Prepared {
                     "mode": "normal",
                     "rng_policies": false,
                 });
+                let Some(request_sha256) = request_sha256 else {
+                    return Ok(Preparation::ParseError(report));
+                };
                 report["sources_sha256"] = json!(hashes);
-                report["request_sha256"] = json!(request_sha256);
+                report["request_sha256"] = json!(LazyLock::force(&request_sha256).clone()?);
                 report["engine_sha256"] = json!(engine_sha256()?);
                 report["compiler_manifest"] = compiler.clone();
                 report["game_sha256"] = json!(catalogue.binding.game_hashes);
@@ -668,12 +929,20 @@ impl Prepared {
             entry: entry.to_owned(),
             seed,
             maximum: Duration(maximum),
+            patience: None,
             hashes,
             compiler: compiler.clone(),
             request_sha256,
             sharing: Mutex::default(),
             counterfactual,
+            fast_aborts: AtomicU32::new(0),
+            freedom: Mutex::new(fast::Freedom::FULL),
         })))
+    }
+
+    /// Abandons seeds that run on. They end with status `simulation_limit`.
+    pub fn set_patience(&mut self, patience: Patience) {
+        self.patience = Some(Arc::new(patience));
     }
 
     pub fn leaderboard(&self) -> Option<&str> {
@@ -701,14 +970,19 @@ impl Prepared {
         entropy: EntropyMode,
         cache: &mut CodeCache,
     ) -> Result<Json, String> {
-        self.run_seed_since(seed, entropy, Instant::now(), cache)
+        self.run_seed_since(seed, entropy, Instant::now(), cache, &|ending: &Ending| {
+            ending.report()
+        })
     }
 
     /// Adds source, request, engine and game hashes to a report.
     pub fn attach_provenance(&self, result: &mut Json) -> Result<(), String> {
+        let Some(request_sha256) = &self.request_sha256 else {
+            return Ok(());
+        };
         result["sources_sha256"] = json!(self.hashes);
         result["compiler_manifest"] = self.compiler.clone();
-        result["request_sha256"] = json!(self.request_sha256);
+        result["request_sha256"] = json!(LazyLock::force(request_sha256).clone()?);
         result["engine_sha256"] = json!(engine_sha256()?);
         result["game_sha256"] = json!(self.catalogue.binding.game_hashes);
         result["asset_sha256"] = json!(self.catalogue.binding.asset_sha256);
@@ -721,13 +995,59 @@ impl Prepared {
     /// Runs a seed with optimistic sharing (see `value::Sharing`). A run that
     /// writes to a shared object is discarded and the seed runs again, with
     /// the same entropy, without sharing; its result is then the only one.
-    fn run_seed_since(
+    fn run_seed_since<Row>(
         &self,
         seed: i32,
         entropy: EntropyMode,
         started: Instant,
         cache: &mut CodeCache,
-    ) -> Result<Json, String> {
+        keep: &impl Fn(&Ending) -> Row,
+    ) -> Result<Row, String> {
+        let engine = if engine_option("reference") {
+            Engine::Reference
+        } else if engine_option("plain") {
+            Engine::Plain
+        } else {
+            Engine::Automatic
+        };
+        self.run_seed_on(engine, seed, entropy, started, cache, None, keep)?
+            .ok_or_else(|| "no engine ran the seed".into())
+    }
+
+    /// Runs a seed on one engine and returns its report with a snapshot of the
+    /// final world, or None when the fast engine gave up. Engine tests compare
+    /// these.
+    pub fn inspect_seed(
+        &self,
+        engine: Engine,
+        seed: i32,
+        cache: &mut CodeCache,
+    ) -> Result<Option<(Json, Json)>, String> {
+        let mut world = Json::Null;
+        let entropy = EntropyMode::Repeatable;
+        let row = self.run_seed_on(
+            engine,
+            seed,
+            entropy,
+            Instant::now(),
+            cache,
+            Some(&mut world),
+            &|ending: &Ending| ending.report(),
+        )?;
+        Ok(row.map(|row| (row, world)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_seed_on<Row>(
+        &self,
+        engine: Engine,
+        seed: i32,
+        entropy: EntropyMode,
+        started: Instant,
+        cache: &mut CodeCache,
+        mut inspect: Option<&mut Json>,
+        keep: &impl Fn(&Ending) -> Row,
+    ) -> Result<Option<Row>, String> {
         let key = match entropy {
             EntropyMode::Native => Some(Entropy::native_key().map_err(|error| error.to_string())?),
             EntropyMode::Repeatable => None,
@@ -736,48 +1056,84 @@ impl Prepared {
             Some(key) => Entropy::native_keyed(key),
             None => Entropy::seeded(seed),
         };
+        let mut fast = matches!(engine, Engine::Automatic | Engine::Fast)
+            && self.aot_result.is_none()
+            && self.globals.is_none()
+            && self.counterfactual.is_none()
+            && (engine == Engine::Fast
+                || self.fast_aborts.load(Ordering::Relaxed) < MAX_FAST_ABORTS);
         // A violated run stops at the write; the seed runs again with the
         // site banned. Each attempt bans a new site, so after enough distinct
         // sites, sharing is not worth retrying for this script.
         loop {
-            let banned = {
+            let sharing = {
                 let sharing = self.sharing.lock().unwrap();
-                (sharing.1 < MAX_SHARING_VIOLATIONS).then(|| sharing.0.clone())
+                (sharing.1 < MAX_SHARING_VIOLATIONS && engine != Engine::Plain)
+                    .then(|| Sharing::new(sharing.0.clone()))
             };
-            let Some(banned) = banned else {
-                break;
+            let inspect = inspect.as_deref_mut();
+            let attempt = if fast {
+                self.attempt_fast(
+                    seed,
+                    entropy,
+                    source(),
+                    sharing,
+                    started,
+                    cache,
+                    inspect,
+                    keep,
+                )?
+            } else if engine == Engine::Fast {
+                return Ok(None);
+            } else {
+                self.attempt(
+                    seed,
+                    entropy,
+                    source(),
+                    sharing,
+                    started,
+                    cache,
+                    inspect,
+                    keep,
+                )?
             };
-            let (row, sharing) = self.run_seed_with(
-                seed,
-                entropy,
-                source(),
-                Some(Sharing::new(banned)),
-                started,
-                cache,
-            )?;
-            let Some(site) = sharing.and_then(|sharing| sharing.violation) else {
-                return Ok(row);
-            };
-            let mut sharing = self.sharing.lock().unwrap();
-            // Workers that find the same site together count it once.
-            if sharing.0.insert(site) {
-                sharing.1 += 1;
+            match attempt {
+                Attempt::Done(row) => {
+                    if fast {
+                        self.fast_aborts.store(0, Ordering::Relaxed);
+                    }
+                    return Ok(Some(row));
+                }
+                Attempt::Overtaken(freedom) => {
+                    let mut allowed = self.freedom.lock().unwrap();
+                    *allowed = allowed.and(freedom);
+                }
+                Attempt::Aborted => {
+                    self.fast_aborts.fetch_add(1, Ordering::Relaxed);
+                    fast = false;
+                }
+                Attempt::Shared(site) => {
+                    if engine_option("trace") {
+                        eprintln!("seed {seed}: a shared object was written: site {site}");
+                    }
+                    let mut sharing = self.sharing.lock().unwrap();
+                    // Workers that find the same site together count it once.
+                    if sharing.0.insert(site) {
+                        sharing.1 += 1;
+                    }
+                }
             }
         }
-        Ok(self
-            .run_seed_with(seed, entropy, source(), None, started, cache)?
-            .0)
     }
 
-    fn run_seed_with(
+    /// The seed's world, and a VM with its sources but no code.
+    fn begin(
         &self,
         seed: i32,
-        entropy: EntropyMode,
         source: Entropy,
         sharing: Option<Sharing>,
-        started: Instant,
         cache: &mut CodeCache,
-    ) -> Result<(Json, Option<Sharing>), String> {
+    ) -> Result<(World, Vm), String> {
         let mut factory = StreamFactory::new(source);
         let mut world = self
             .config
@@ -795,24 +1151,126 @@ impl Prepared {
         let mut vm =
             Vm::with_shared_environment(Arc::clone(&self.sources), Arc::clone(&self.environment));
         vm.adopt_cache(std::mem::take(cache));
-        vm.use_prepared_workspace(Arc::clone(&self.workspace));
-        vm.insert_shared_program(&self.entry, Arc::clone(&self.program));
         if let Some(sharing) = sharing {
             vm.heap.enable_sharing(sharing);
         }
+        Ok((world, vm))
+    }
+
+    fn services(&self) -> Services {
+        Services::new(
+            Arc::clone(&self.catalogue),
+            Box::new(OriginalCollation {
+                culture: crate::case::Culture::EnGb,
+            }),
+            Box::new(OriginalFormat),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attempt_fast<Row>(
+        &self,
+        seed: i32,
+        entropy: EntropyMode,
+        source: Entropy,
+        sharing: Option<Sharing>,
+        started: Instant,
+        cache: &mut CodeCache,
+        inspect: Option<&mut Json>,
+        keep: &impl Fn(&Ending) -> Row,
+    ) -> Result<Attempt<Row>, String> {
+        let (world, vm) = self.begin(seed, source, sharing, cache)?;
+        let freedom = *self.freedom.lock().unwrap();
+        let services = self.services();
+        let engine = fast::Engine::new(world, vm, services, &self.entry, &self.program, freedom);
+        let initialized = Instant::now();
+        let run_deadline = started + HARD_MAX_RUN_WALL;
+        let run = engine.and_then(|mut engine| {
+            engine.patience.clone_from(&self.patience);
+            engine.wall_deadline = Some(run_deadline);
+            let end = engine.run(self.maximum)?;
+            Ok((engine, end))
+        });
+        let (mut engine, (progress, events)) = match run {
+            Ok(run) => run,
+            Err(fast::Abort::Overtaken(allowed)) if allowed != freedom => {
+                if engine_option("trace") {
+                    eprintln!("seed {seed}: a drone ran too far ahead: {allowed:?}");
+                }
+                return Ok(Attempt::Overtaken(allowed));
+            }
+            Err(reason) => {
+                if engine_option("trace") {
+                    eprintln!("seed {seed}: the fast engine gave up: {reason:?}");
+                }
+                return Ok(Attempt::Aborted);
+            }
+        };
+        let execution = initialized.elapsed().as_secs_f64();
+        if let Some(sharing) = engine.vm.heap.take_sharing() {
+            // Later seeds need not find these sites out again.
+            let mut known = self.sharing.lock().unwrap();
+            if sharing.banned.len() > known.0.len() {
+                known.0.extend(sharing.banned);
+            }
+        }
+        let (status, error) = if engine.wall_timed_out {
+            (
+                "wall_timeout",
+                json!({
+                    "key": "wall_timeout",
+                    "limit_seconds": HARD_MAX_RUN_WALL.as_secs(),
+                }),
+            )
+        } else if progress == Progress::Finished {
+            ("finished", Json::Null)
+        } else {
+            ("simulation_limit", Json::Null)
+        };
+        let row = keep(&Ending {
+            prepared: self,
+            entropy,
+            seed,
+            status,
+            error,
+            world: &engine.world,
+            operations: engine.global_ops(),
+            output: &engine.host.output,
+            events,
+            initialization: (initialized - started).as_secs_f64(),
+            execution,
+            counterfactual: None,
+        });
+        if let Some(inspect) = inspect {
+            *inspect = crate::verify_world::snapshot(&engine.world);
+        }
+        *cache = engine.vm.take_cache();
+        Ok(Attempt::Done(row))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attempt<Row>(
+        &self,
+        seed: i32,
+        entropy: EntropyMode,
+        source: Entropy,
+        sharing: Option<Sharing>,
+        started: Instant,
+        cache: &mut CodeCache,
+        inspect: Option<&mut Json>,
+        keep: &impl Fn(&Ending) -> Row,
+    ) -> Result<Attempt<Row>, String> {
+        let (world, mut vm) = self.begin(seed, source, sharing, cache)?;
+        vm.use_prepared_workspace(Arc::clone(&self.workspace));
+        vm.insert_shared_program(&self.entry, Arc::clone(&self.program));
         let mut execution = Execution::new(world, vm, &self.entry)?;
         if let Some(config) = &self.counterfactual {
             execution.counterfactual = Some(Box::new(crate::counterfactual::Counterfactual::new(
                 Arc::clone(config),
             )));
         }
-        let mut host = Services::new(
-            Arc::clone(&self.catalogue),
-            Box::new(OriginalCollation {
-                culture: crate::case::Culture::EnGb,
-            }),
-            Box::new(OriginalFormat),
-        );
+        execution.patience.clone_from(&self.patience);
+        let mut host = self.services();
         if let Some(globals) = &self.globals {
             execution
                 .initialize_globals(globals, &host)
@@ -845,87 +1303,56 @@ impl Prepared {
             };
             (progress, events)
         };
-        let execution_wall = initialized.elapsed().as_secs_f64();
-        let sharing = execution.vm.heap.take_sharing();
-        if sharing
-            .as_ref()
-            .is_some_and(|sharing| sharing.violation.is_some())
+        let elapsed = initialized.elapsed().as_secs_f64();
+        if let Some(site) = execution
+            .vm
+            .heap
+            .take_sharing()
+            .and_then(|sharing| sharing.violation)
         {
             *cache = execution.vm.take_cache();
-            return Ok((Json::Null, sharing));
+            return Ok(Attempt::Shared(site));
         }
-        let status = if execution.wall_timed_out {
-            "wall_timeout"
+        let (status, error) = if execution.wall_timed_out {
+            (
+                "wall_timeout",
+                json!({
+                    "key": "wall_timeout",
+                    "limit_seconds": HARD_MAX_RUN_WALL.as_secs(),
+                }),
+            )
         } else {
-            match progress {
-                Progress::Finished => "finished",
-                Progress::Goal => "simulation_limit",
-                Progress::Deadlocked => "deadlocked",
-                Progress::Paused => "runtime_error",
-                Progress::Fault => "native_runtime_fault",
-                _ => unreachable!(),
-            }
+            (
+                match progress {
+                    Progress::Finished => "finished",
+                    Progress::Goal => "simulation_limit",
+                    Progress::Deadlocked => "deadlocked",
+                    Progress::Paused => "runtime_error",
+                    Progress::Fault => "native_runtime_fault",
+                    _ => unreachable!(),
+                },
+                failure(&execution),
+            )
         };
-        let items: BTreeMap<_, _> = self
-            .catalogue
-            .items
-            .iter()
-            .map(|definition| {
-                let value = execution.world.stock.items[definition.id];
-                let bits = format!("{:016x}", value.to_bits());
-                (
-                    definition.name.clone(),
-                    json!({"value": value, "bits": bits}),
-                )
-            })
-            .collect();
-        let goal = &self.config.goal;
-        let run_error = if execution.wall_timed_out {
-            json!({
-                "key": "wall_timeout",
-                "limit_seconds": HARD_MAX_RUN_WALL.as_secs(),
-            })
-        } else {
-            failure(&execution)
-        };
-        let mut row = json!({
-            "schema": "tfwr-rust-result-v1",
-            "status": status,
-            "error": run_error,
-            "mode": "normal",
-            "rng_policies": false,
-            "entropy": entropy.name(),
-            "entry": self.entry,
-            "seed": seed,
-            "leaderboard": self.leaderboard,
-            "simulated_ns": execution.world.clock.now.0,
-            "simulated_seconds": execution.world.clock.now.seconds(),
-            "global_operations": execution.global_ops,
-            "global_operations_bits": format!("{:016x}", execution.global_ops.to_bits()),
-            "used_power": execution.world.used_power,
-            "goal_met": !execution.wall_timed_out && progress == Progress::Finished && goal.met(&execution.world),
-            "goal_type": match goal {
-                Goal::Simulation => "simulation",
-                Goal::Reset(_) => "reset",
-                Goal::Resources(_) => "resources",
-            },
-            "items": items,
-            "output": host.output.iter().map(|units| String::from_utf16_lossy(units)).collect::<Vec<_>>(),
-            "output_utf16_units": host.output,
-            "events": events,
-            "timing": {
-                "initialization_wall_seconds": (initialized - started).as_secs_f64(),
-                "execution_wall_seconds": execution_wall,
-            },
-            "final_drones": execution.world.drones.iter().flatten().count(),
+        let row = keep(&Ending {
+            prepared: self,
+            entropy,
+            seed,
+            status,
+            error,
+            world: &execution.world,
+            operations: execution.global_ops,
+            output: &host.output,
+            events,
+            initialization: (initialized - started).as_secs_f64(),
+            execution: elapsed,
+            counterfactual: execution.counterfactual.as_deref(),
         });
-        if let Some(cf) = &execution.counterfactual {
-            row["counterfactual"] = json!(true);
-            row["counterfactual_rules"] = cf.rules_json();
-            row["counterfactual_hits"] = cf.hits_json();
+        if let Some(inspect) = inspect {
+            *inspect = crate::verify_world::snapshot(&execution.world);
         }
         *cache = execution.vm.take_cache();
-        Ok((row, sharing))
+        Ok(Attempt::Done(row))
     }
 }
 
@@ -958,10 +1385,7 @@ fn failure(execution: &Execution) -> Json {
         .filter_map(|scope| vm.scopes[*scope as usize].function)
         .map(|location| {
             let code = &vm.codes[location.module as usize];
-            let name = match &code.program.nodes[location.node].form {
-                crate::ast::Form::Function { name, .. } => name,
-                _ => "",
-            };
+            let name = code.program.function_name(location.node);
             json!({"module": &*code.name, "function": name})
         })
         .collect();

@@ -1,7 +1,8 @@
 //! Tokenization follows the game language, not Python. Text and spans use UTF-16
 //! code units, including unmatched surrogate units, like the original runtime.
 
-use crate::unicode_bmp::CHARACTER_RANGES;
+use crate::{ast::Op, unicode_bmp::CHARACTER_RANGES};
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -48,16 +49,24 @@ pub enum Kind {
     Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Token {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Token<'a> {
     pub kind: Kind,
-    pub value: Vec<u16>,
+    pub value: &'a [u16],
     pub start: usize,
 }
 
-impl Token {
+impl Token<'_> {
     pub fn text(&self) -> String {
-        String::from_utf16_lossy(&self.value)
+        if self.value.iter().any(|unit| *unit >= 128) {
+            return String::from_utf16_lossy(self.value);
+        }
+        let bytes = self.value.iter().map(|unit| *unit as u8).collect();
+        String::from_utf8(bytes).expect("ASCII")
+    }
+    /// The text of an operator or keyword.
+    pub fn op(&self) -> Op {
+        Op::new(self.value)
     }
     pub fn end(&self) -> usize {
         self.start + self.value.len()
@@ -67,11 +76,125 @@ impl Token {
     }
 }
 
-#[derive(Debug)]
-pub struct Tokens {
-    pub items: Vec<Token>,
+/// Where a token is. One without a length is the line break before the code.
+#[derive(Clone, Copy, Debug)]
+struct Span {
+    start: u32,
+    length: u32,
+    kind: Kind,
+}
+
+/// Tokens read together, while the tables they need are at hand.
+const BATCH: usize = 128;
+
+/// Splits code into tokens as they are asked for. Line breaks at the end are
+/// left out.
+pub struct Tokens<'a> {
+    code: &'a [u16],
+    position: usize,
+    /// Tokens read ahead, then line breaks that count once another token
+    /// follows.
+    spans: Vec<Span>,
+    /// The current one, and where the line breaks begin.
+    at: usize,
+    ready: usize,
     pub unknown: bool,
+    /// Where the last token read ends.
     pub last_index: usize,
+}
+
+impl<'a> Tokens<'a> {
+    /// The tokens of code that went through `normalize`.
+    pub fn new(code: &'a [u16]) -> Self {
+        assert!(u32::try_from(code.len()).is_ok(), "code too long");
+        let mut tokens = Self {
+            code,
+            position: 0,
+            spans: Vec::with_capacity(BATCH + 32),
+            at: 0,
+            ready: 0,
+            unknown: false,
+            last_index: 0,
+        };
+        tokens.spans.push(Span {
+            start: 0,
+            length: 0,
+            kind: Kind::Newline,
+        });
+        tokens.read();
+        tokens
+    }
+    /// Reads until a batch is ready or no token is left.
+    #[inline(never)]
+    fn read(&mut self) {
+        self.spans.drain(..self.at);
+        self.ready -= self.at;
+        self.at = 0;
+        while self.ready < BATCH && self.position < self.code.len() {
+            let start = self.position;
+            let (kind, end) = token(self.code, start);
+            self.position = end;
+            if kind == Kind::Ignore {
+                continue;
+            }
+            self.spans.push(Span {
+                start: start as u32,
+                length: (end - start) as u32,
+                kind,
+            });
+            if kind != Kind::Newline {
+                self.ready = self.spans.len();
+                self.unknown |= kind == Kind::Unknown;
+                self.last_index = end;
+            }
+        }
+    }
+    #[inline]
+    fn span(&self, at: usize) -> Option<&Span> {
+        if at < self.ready {
+            self.spans.get(at)
+        } else {
+            None
+        }
+    }
+    /// The kind of the current token.
+    #[inline]
+    pub fn kind(&self) -> Option<Kind> {
+        self.span(self.at).map(|span| span.kind)
+    }
+    /// The kind of the one after it.
+    #[inline]
+    pub fn look(&self) -> Option<Kind> {
+        self.span(self.at + 1).map(|span| span.kind)
+    }
+    #[inline]
+    pub fn current(&self) -> Option<Token<'a>> {
+        let span = self.span(self.at)?;
+        let start = span.start as usize;
+        Some(Token {
+            kind: span.kind,
+            value: match span.length as usize {
+                0 => &[10],
+                length => &self.code[start..start + length],
+            },
+            start,
+        })
+    }
+    #[inline]
+    pub fn advance(&mut self) {
+        self.at += 1;
+        if self.at + 1 >= self.ready && self.position < self.code.len() {
+            self.read();
+        }
+    }
+}
+impl<'a> Iterator for Tokens<'a> {
+    type Item = Token<'a>;
+    fn next(&mut self) -> Option<Token<'a>> {
+        let token = self.current()?;
+        self.advance();
+        Some(token)
+    }
 }
 
 const ASCII_FLAGS: [u8; 128] = {
@@ -91,6 +214,7 @@ const ASCII_FLAGS: [u8; 128] = {
 };
 
 // Bits: Char.IsLetterOrDigit, Regex \w, Regex \d, Regex \s, Regex \b word.
+#[inline]
 pub fn character_flags(unit: u16) -> u8 {
     if let Some(&flags) = ASCII_FLAGS.get(unit as usize) {
         return flags;
@@ -103,6 +227,7 @@ pub fn character_flags(unit: u16) -> u8 {
     if unit <= range.1 { range.2 } else { 0 }
 }
 
+#[inline]
 fn flag(code: &[u16], position: usize, mask: u8) -> bool {
     code.get(position)
         .is_some_and(|unit| character_flags(*unit) & mask != 0)
@@ -174,6 +299,135 @@ const CONSTANT_PREFIXES: [u64; 128] = {
     }
     prefixes
 };
+
+/// What a token that begins with an ASCII character can be.
+#[derive(Clone, Copy)]
+enum Start {
+    /// A name or a keyword.
+    Word,
+    Digit,
+    Space,
+    Newline,
+    Equal,
+    Dot,
+    /// Always this token.
+    One(Kind),
+    Other,
+}
+const STARTS: [Start; 128] = {
+    let mut starts = [Start::Other; 128];
+    let mut unit = 0;
+    while unit < starts.len() {
+        starts[unit] = match unit as u8 {
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => Start::Word,
+            b'0'..=b'9' => Start::Digit,
+            b' ' => Start::Space,
+            b'\n' => Start::Newline,
+            b'=' => Start::Equal,
+            b'.' => Start::Dot,
+            _ => Start::Other,
+        };
+        let candidates = CONSTANT_PREFIXES[unit];
+        if candidates.count_ones() == 1 {
+            let (text, boundary, kind) = CONSTANTS[candidates.trailing_zeros() as usize];
+            if text.len() == 1 && !boundary {
+                starts[unit] = Start::One(kind);
+            }
+        }
+        unit += 1;
+    }
+    starts
+};
+
+/// The token at `position` and where it ends. Common ones among ASCII
+/// characters are told apart by their first; `rules` decides the rest.
+#[inline]
+fn token(code: &[u16], position: usize) -> (Kind, usize) {
+    // The first position from `end` on without this flag, if an ASCII
+    // character or nothing is there.
+    let skip = |mut end: usize, mask: u8| loop {
+        match code.get(end) {
+            None => return Some(end),
+            Some(unit) => match ASCII_FLAGS.get(usize::from(*unit)) {
+                None => return None,
+                Some(flags) if flags & mask == 0 => return Some(end),
+                _ => end += 1,
+            },
+        }
+    };
+    let next = position + 1;
+    let start = STARTS.get(usize::from(code[position])).copied();
+    match start.unwrap_or(Start::Other) {
+        Start::Word => {
+            if let Some(end) = skip(next, 2)
+                && let Some(kind) = word(&code[position..end])
+            {
+                return (kind, end);
+            }
+        }
+        Start::Digit => {
+            if let Some(end) = skip(next, 4)
+                && code.get(end).is_none_or(|unit| *unit != 46)
+                && !flag(code, end, 16)
+            {
+                return (Kind::Number, end);
+            }
+        }
+        Start::Space => {
+            let mut end = next;
+            while code.get(end) == Some(&32) {
+                end += 1;
+            }
+            if code
+                .get(end)
+                .is_none_or(|unit| (33..128).contains(unit) || *unit == 10)
+            {
+                return (Kind::Ignore, end);
+            }
+        }
+        Start::Newline => {
+            let mut end = next;
+            while code.get(end).is_some_and(|unit| *unit == 32 || *unit == 9) {
+                end += 1;
+            }
+            return (Kind::Newline, end);
+        }
+        Start::Equal => {
+            return match code.get(next) {
+                Some(61) => (Kind::Compare, next + 1),
+                _ => (Kind::Assign, next),
+            };
+        }
+        Start::Dot => {
+            if code.get(next).is_none_or(|unit| *unit < 128) && !flag(code, next, 4) {
+                return (Kind::Dot, next);
+            }
+        }
+        Start::One(kind) => return (kind, next),
+        Start::Other => {}
+    }
+    rules(code, position)
+}
+/// The kind of a whole word of ASCII characters. `not` may go on.
+#[inline]
+fn word(text: &[u16]) -> Option<Kind> {
+    let mut candidates = CONSTANT_PREFIXES[usize::from(text[0])];
+    while candidates != 0 {
+        let (constant, _, kind) = CONSTANTS[candidates.trailing_zeros() as usize];
+        candidates &= candidates - 1;
+        if constant.len() == text.len() && starts(text, 0, constant) {
+            return Some(kind);
+        }
+    }
+    match text {
+        [105, 110] => Some(Kind::In),
+        [110, 111, 116] => None,
+        _ => Some(Kind::Identifier),
+    }
+}
+fn rules(code: &[u16], position: usize) -> (Kind, usize) {
+    constant_token(code, position).unwrap_or_else(|| regex_token(code, position))
+}
 
 fn constant_token(code: &[u16], position: usize) -> Option<(Kind, usize)> {
     let mut candidates = *CONSTANT_PREFIXES.get(code[position] as usize)?;
@@ -281,48 +535,14 @@ fn regex_token(code: &[u16], position: usize) -> (Kind, usize) {
     (Kind::Unknown, end)
 }
 
-pub fn tokenize(code: &[u16]) -> Tokens {
-    let normalized;
-    let code = if code.contains(&11) {
-        normalized = code
-            .iter()
+/// The code as the lexer reads it: a vertical tab ends a line.
+pub fn normalize(code: &[u16]) -> Cow<'_, [u16]> {
+    if code.contains(&11) {
+        code.iter()
             .map(|&unit| if unit == 11 { 10 } else { unit })
-            .collect::<Vec<_>>();
-        normalized.as_slice()
+            .collect()
     } else {
-        code
-    };
-    let mut items = vec![Token {
-        kind: Kind::Newline,
-        value: vec![10],
-        start: 0,
-    }];
-    let mut position = 0;
-    let mut unknown = false;
-    while position < code.len() {
-        let (kind, end) =
-            constant_token(code, position).unwrap_or_else(|| regex_token(code, position));
-        if kind != Kind::Ignore {
-            items.push(Token {
-                kind,
-                value: code[position..end].to_vec(),
-                start: position,
-            });
-        }
-        unknown |= kind == Kind::Unknown;
-        position = end;
-    }
-    while items
-        .last()
-        .is_some_and(|token| token.kind == Kind::Newline)
-    {
-        items.pop();
-    }
-    let last_index = items.last().map_or(0, Token::end);
-    Tokens {
-        items,
-        unknown,
-        last_index,
+        code.into()
     }
 }
 
@@ -347,6 +567,36 @@ mod tests {
     }
 
     #[test]
+    fn common_tokens_follow_the_rules() {
+        let pieces = [
+            "a", "if", "in", "not", "not in", "_", "x1", "1", "12", ".", "1.5", ".5", " ", "  ",
+            "\t", "\r", "\n", "\n  ", "\n\t", "=", "==", "+", "-", "*", "/", "%", "<", ">", "!",
+            "(", ")", "[", "]", "{", "}", ",", ":", "|", "#", "'", "\"", "$", "é", "\u{301}",
+            "\u{a0}", "\u{663}", "🦀", "\u{b}", "def", "global", "orange", "elif",
+        ];
+        let mut seed = 1_u64;
+        for _ in 0..20_000 {
+            let mut code = vec![];
+            for _ in 0..6 {
+                seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                let piece = pieces[(seed >> 33) as usize % pieces.len()];
+                code.extend(piece.encode_utf16());
+            }
+            for position in 0..code.len() {
+                assert_eq!(token(&code, position), rules(&code, position), "{code:?}");
+            }
+        }
+    }
+
+    /// So a name in UTF-16 and its text tell the same names apart.
+    #[test]
+    fn names_have_no_surrogates() {
+        for unit in 0xd800..=0xdfff {
+            assert_eq!(character_flags(unit), 0);
+        }
+    }
+
+    #[test]
     fn ascii_flags_match_shipped_character_ranges() {
         for unit in 0..128u16 {
             let expected = CHARACTER_RANGES
@@ -361,18 +611,20 @@ mod tests {
 
     #[test]
     fn game_strings_do_not_use_python_escape_processing() {
-        let stream = tokenize(&"x = 'a\\'b'".encode_utf16().collect::<Vec<_>>());
-        assert_eq!(stream.items[3].text(), "'a\\'");
-        assert_eq!(stream.items[4].text(), "b");
+        let code = "x = 'a\\'b'".encode_utf16().collect::<Vec<_>>();
+        let mut stream = Tokens::new(&code);
+        assert_eq!(stream.nth(3).unwrap().text(), "'a\\'");
+        assert_eq!(stream.next().unwrap().text(), "b");
         assert!(stream.unknown);
     }
 
     #[test]
     fn newline_tokens_capture_indentation_and_keep_utf16_spans() {
-        let stream = tokenize(&"x='🦀'\n\tpass\n".encode_utf16().collect::<Vec<_>>());
-        let newline = &stream.items[4];
+        let code = "x='🦀'\n\tpass\n".encode_utf16().collect::<Vec<_>>();
+        let mut stream = Tokens::new(&code);
+        let newline = stream.nth(4).unwrap();
         assert_eq!(newline.kind, Kind::Newline);
-        assert_eq!(newline.value, vec![10, 9]);
+        assert_eq!(newline.value, [10, 9]);
         assert_eq!(newline.start, 6);
         assert_eq!(stream.last_index, 12);
     }
