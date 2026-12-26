@@ -227,6 +227,7 @@ pub struct Thread {
     pub native_debug_yield: u8,
     pub target: f64,
     pub start_ops: f64,
+    pub vm_credit: f64,
     pub active: Activation,
     pub modules: HashMap<String, Value>,
     pub random: MonoRandom,
@@ -260,6 +261,7 @@ impl Thread {
             native_debug_yield: 0,
             op_count: start_ops,
             start_ops,
+            vm_credit: 0.0,
             last_consumed: start_ops,
             target: start_ops,
             drone_id,
@@ -439,6 +441,8 @@ pub struct Vm {
     /// Build local/scope layouts up front and compile function bodies on first
     /// use. Set before loading any code. Defaults to eager compilation.
     pub defer_functions: bool,
+    /// Counterfactual scaling applied strictly to non-API interpreter op costs.
+    pub vm_scale: f64,
     cache: CodeCache,
     /// Kept between copies so its maps keep their capacity.
     clone_map: value::CloneMap,
@@ -645,6 +649,7 @@ impl Vm {
             proven_features: 0,
             observe_nodes: false,
             defer_functions: false,
+            vm_scale: 1.0,
             cache: CodeCache::default(),
             clone_map: value::CloneMap::default(),
             code_copies: crate::fxhash::FxHashMap::default(),

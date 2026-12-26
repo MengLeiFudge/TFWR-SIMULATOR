@@ -80,6 +80,7 @@ pub struct PollRule {
 pub struct Config {
     pub action_specs: Vec<String>,
     pub poll_specs: Vec<String>,
+    pub vm_scale: Option<f64>,
     /// Stored in reverse input order so later rules override earlier ones,
     /// matching `Counterfactual.cs`.
     pub action_rules: Vec<ActionRule>,
@@ -103,8 +104,33 @@ fn action_code(name: &str) -> Option<u16> {
 }
 
 impl Config {
-    pub fn parse(action_specs: &[String], poll_specs: &[String]) -> Result<Option<Self>, String> {
-        if action_specs.is_empty() && poll_specs.is_empty() {
+    pub fn parse_vm_scale(spec: &str) -> Result<f64, String> {
+        let factor: f64 = spec.parse().map_err(|_| {
+            format!(
+                "expected --vm-scale factor in [0.01, 10.0] (strictly positive): {spec}"
+            )
+        })?;
+        if !factor.is_finite() || !(0.01..=10.0).contains(&factor) {
+            return Err(format!(
+                "expected --vm-scale factor in [0.01, 10.0] (strictly positive): {spec}"
+            ));
+        }
+        Ok(factor)
+    }
+
+    pub fn parse(
+        action_specs: &[String],
+        poll_specs: &[String],
+        vm_scale: Option<f64>,
+    ) -> Result<Option<Self>, String> {
+        if let Some(factor) = vm_scale
+            && (!factor.is_finite() || !(0.01..=10.0).contains(&factor))
+        {
+            return Err(format!(
+                "expected --vm-scale factor in [0.01, 10.0] (strictly positive): {factor}"
+            ));
+        }
+        if action_specs.is_empty() && poll_specs.is_empty() && vm_scale.is_none() {
             return Ok(None);
         }
         let mut parsed_actions = Vec::with_capacity(action_specs.len());
@@ -178,6 +204,7 @@ impl Config {
         Ok(Some(Self {
             action_specs: action_specs.to_vec(),
             poll_specs: poll_specs.to_vec(),
+            vm_scale,
             action_rules: parsed_actions,
             poll_rules,
             action_mask,
@@ -207,13 +234,23 @@ impl Config {
         };
         let actions = read_list("act_cost")?;
         let polls = read_list("poll_ripe")?;
-        Self::parse(&actions, &polls)
+        let vm_scale = match object.get("vm_scale") {
+            None | Some(Json::Null) => None,
+            Some(Json::Number(n)) => Some(
+                n.as_f64()
+                    .ok_or("counterfactual.vm_scale must be a finite number")?,
+            ),
+            Some(Json::String(s)) => Some(Self::parse_vm_scale(s)?),
+            _ => return Err("counterfactual.vm_scale must be a number".into()),
+        };
+        Self::parse(&actions, &polls, vm_scale)
     }
 
     pub fn rules_json(&self) -> Json {
         json!({
             "act_cost": self.action_specs,
             "poll_ripe": self.poll_specs,
+            "vm_scale": self.vm_scale,
         })
     }
 }
@@ -413,9 +450,11 @@ mod tests {
                 "swap:LB_Cactus.py:42=0".into(),
             ],
             &["lb_hay_single.py:12".into()],
+            Some(0.5),
         )
         .unwrap()
         .unwrap();
+        assert_eq!(cfg.vm_scale, Some(0.5));
         assert_eq!(cfg.action_rules.len(), 3);
         // Reversed: last rule appears first.
         assert_eq!(cfg.action_rules[0].spec, "swap:LB_Cactus.py:42=0");
@@ -428,11 +467,15 @@ mod tests {
 
     #[test]
     fn rejects_invalid_specs() {
-        assert!(Config::parse(&["unknown=0.5".into()], &[]).is_err());
-        assert!(Config::parse(&["move=-1".into()], &[]).is_err());
-        assert!(Config::parse(&["move:dir/a.py:1=0.5".into()], &[]).is_err());
-        assert!(Config::parse(&["move:a.py:10-5=0.5".into()], &[]).is_err());
-        assert!(Config::parse(&[], &["a.py:1-2".into()]).is_err());
+        assert!(Config::parse(&["unknown=0.5".into()], &[], None).is_err());
+        assert!(Config::parse(&["move=-1".into()], &[], None).is_err());
+        assert!(Config::parse(&["move:dir/a.py:1=0.5".into()], &[], None).is_err());
+        assert!(Config::parse(&["move:a.py:10-5=0.5".into()], &[], None).is_err());
+        assert!(Config::parse(&[], &["a.py:1-2".into()], None).is_err());
+        assert!(Config::parse(&[], &[], Some(0.0)).is_err());
+        assert!(Config::parse(&[], &[], Some(-0.5)).is_err());
+        assert!(Config::parse(&[], &[], Some(20.0)).is_err());
+        assert!(Config::parse(&[], &[], Some(0.25)).unwrap().is_some());
     }
 
     #[test]

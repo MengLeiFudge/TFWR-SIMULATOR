@@ -68,7 +68,7 @@ impl Vm {
                 }
             };
         }
-        macro_rules! charge {
+        macro_rules! charge_raw {
             ($ops:expr) => {
                 thread.op_count += $ops;
                 if thread.op_count >= target
@@ -77,6 +77,25 @@ impl Vm {
                         && (thread.observer_stop_at_yield || thread.native_debug_yield != 0))
                 {
                     suspend_if!();
+                }
+            };
+        }
+        macro_rules! charge {
+            ($ops:expr) => {
+                if self.vm_scale == 1.0 {
+                    charge_raw!($ops);
+                } else {
+                    let raw = $ops;
+                    if raw > 0.0 {
+                        let acc = thread.vm_credit + raw * self.vm_scale;
+                        let whole = (acc + 1e-12).floor();
+                        thread.vm_credit = (acc - whole).max(0.0);
+                        if whole > 0.0 {
+                            charge_raw!(whole);
+                        }
+                    } else {
+                        charge_raw!(0.0);
+                    }
                 }
             };
         }
@@ -184,7 +203,7 @@ impl Vm {
                         .push((ast::BUILTINS[index as usize], location!($node)));
                 }
                 let ops = check!(self.builtin(thread, index, $buffer, host));
-                charge!(if $dynamic_free { ops.max(1.0) } else { ops });
+                charge_raw!(if $dynamic_free { ops.max(1.0) } else { ops });
             }};
         }
         macro_rules! call_arguments {

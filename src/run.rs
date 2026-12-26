@@ -1265,6 +1265,9 @@ impl Prepared {
         vm.insert_shared_program(&self.entry, Arc::clone(&self.program));
         let mut execution = Execution::new(world, vm, &self.entry)?;
         if let Some(config) = &self.counterfactual {
+            if let Some(scale) = config.vm_scale {
+                execution.vm.vm_scale = scale;
+            }
             execution.counterfactual = Some(Box::new(crate::counterfactual::Counterfactual::new(
                 Arc::clone(config),
             )));

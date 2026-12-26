@@ -41,6 +41,7 @@ Simulate scripts from The Farmer Was Replaced without the game.
   --no-siblings            Include only the entry and explicit modules.
   --act-cost SPEC          Counterfactual action cost rule (repeatable).
   --poll-ripe SPEC         Counterfactual instant-ripen on can_harvest (repeatable).
+  --vm-scale FACTOR        Counterfactual non-API VM op scale in [0.01, 10.0].
   --json                   Print the full result as JSON.
 \nHardcoded safety limits (non-configurable):
   Per-seed wall clock: 5 s; per-process wall clock: 15 s.
@@ -109,6 +110,7 @@ struct Options {
     csv: Option<PathBuf>,
     act_cost: Vec<String>,
     poll_ripe: Vec<String>,
+    vm_scale: Option<f64>,
 }
 
 pub(crate) fn dispatch(args: &[String]) -> ExitCode {
@@ -183,6 +185,13 @@ impl Options {
                 "--jobs" => result.jobs = Some(numeric(flag, &mut iter)?),
                 "--act-cost" => result.act_cost.push(argument(flag, &mut iter)?.into()),
                 "--poll-ripe" => result.poll_ripe.push(argument(flag, &mut iter)?.into()),
+                "--vm-scale" => {
+                    if result.vm_scale.is_some() {
+                        return Err("--vm-scale may only be given once".into());
+                    }
+                    let raw = argument(flag, &mut iter)?;
+                    result.vm_scale = Some(tfwr_sim::counterfactual::Config::parse_vm_scale(raw)?);
+                }
                 "--" => {
                     result.set_entry(argument("script path", &mut iter)?)?;
                     if iter.next().is_some() {
@@ -247,11 +256,16 @@ impl Options {
             entry,
             sources,
         )?;
-        if !self.act_cost.is_empty() || !self.poll_ripe.is_empty() {
-            tfwr_sim::counterfactual::Config::parse(&self.act_cost, &self.poll_ripe)?;
+        if !self.act_cost.is_empty() || !self.poll_ripe.is_empty() || self.vm_scale.is_some() {
+            tfwr_sim::counterfactual::Config::parse(
+                &self.act_cost,
+                &self.poll_ripe,
+                self.vm_scale,
+            )?;
             request["counterfactual"] = json!({
                 "act_cost": self.act_cost,
                 "poll_ripe": self.poll_ripe,
+                "vm_scale": self.vm_scale,
             });
         }
         Ok((request, scripts, parsing))
